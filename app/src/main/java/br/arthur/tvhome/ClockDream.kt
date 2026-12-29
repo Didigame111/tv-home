@@ -2,12 +2,14 @@ package br.arthur.tvhome
 
 import android.content.Context
 import android.graphics.Color
+import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
 import android.service.dreams.DreamService
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.Window
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -21,6 +23,15 @@ interface Saver {
     fun stop()
 }
 
+/**
+ * A saver covers every pixel, so its window needs no background of its own, and an opaque one
+ * lets the TV's display hardware show it without blending it over whatever is behind.
+ */
+fun Window.showOnlySaver() {
+    setFormat(PixelFormat.OPAQUE)
+    setBackgroundDrawable(null)
+}
+
 /** Hosts a [Saver]. Plain views, so a screensaver costs little compared with Ambient mode. */
 abstract class SaverDream : DreamService() {
     private var saver: Saver? = null
@@ -32,6 +43,7 @@ abstract class SaverDream : DreamService() {
         isInteractive = false
         isFullscreen = true
         isScreenBright = false
+        window?.showOnlySaver()
         setContentView(create().also { saver = it }.view)
     }
 
@@ -114,11 +126,15 @@ class DriftingClock(private val context: Context, private val restAlpha: Float, 
         setPadding(dp(4), dp(6), 0, 0)
         if (shadow) setShadowLayer(dp(8).toFloat(), 0f, dp(1).toFloat(), 0x66000000)
     }
+    /** Room round the words for their shadow. */
+    private val edge = dp(if (shadow) 30 else 8)
     val view = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         alpha = 0f
-        clipChildren = false
-        clipToPadding = false
+        setPadding(edge, edge, edge, edge)
+        // Kept as one picture on the GPU: the big soft-edged words are drawn once a minute, not
+        // blurred and blended off-screen again on every frame of the sky behind them.
+        setLayerType(View.LAYER_TYPE_HARDWARE, null)
         // Wrap, not the vertical LinearLayout's default match_parent: a match_parent TextView keeps
         // its old width when the text changes, so a wider minute wrapped its last digit out of view.
         addView(time, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
@@ -131,9 +147,9 @@ class DriftingClock(private val context: Context, private val restAlpha: Float, 
         view.animate().alpha(0f).setDuration(if (view.alpha > 0f) 700 else 0).withEndAction {
             refresh()
             view.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-            val (x, y) = place(view.measuredWidth, view.measuredHeight)
-            view.translationX = x
-            view.translationY = y
+            val (x, y) = place(view.measuredWidth - 2 * edge, view.measuredHeight - 2 * edge)
+            view.translationX = x - edge
+            view.translationY = y - edge
             view.animate().alpha(restAlpha).setDuration(1400).start()
         }.start()
     }

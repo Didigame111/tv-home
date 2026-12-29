@@ -13,7 +13,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.Animatable as ColorAnimatable
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -80,6 +80,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -89,7 +94,6 @@ import androidx.core.graphics.scale
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.compose.currentStateAsState
 import androidx.lifecycle.repeatOnLifecycle
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
@@ -102,6 +106,7 @@ import coil3.request.crossfade
 import coil3.toBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okio.Path.Companion.toOkioPath
@@ -144,7 +149,8 @@ fun HomeScreen(vm: HomeViewModel) {
             .build()
     }
 
-    val state by vm.state.collectAsStateWithLifecycle()
+    val vmState = vm.state.collectAsStateWithLifecycle()
+    val state by vmState
     val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
@@ -229,16 +235,29 @@ fun HomeScreen(vm: HomeViewModel) {
     /** Where Back from All apps returns: the top bar's button or the tile it was opened from. */
     var allAppsFrom by remember { mutableStateOf(ALL_APPS_TILE) }
 
-    // Spotlight: the most recent things to resume, one at a time.
-    val spotlight = state.recommendations.take(SPOTLIGHT_MAX)
+    // What changes with every press or slide (the focused section, the slide, the fades) is read
+    // only in effects, in drawing, or in the small local composables below, never directly here:
+    // a read here would rebuild every card on the screen each time.
+
+    // Spotlight: popular films and shows, one at a time.
+    val spotlight by remember { derivedStateOf { vmState.value.recommendations.take(SPOTLIGHT_MAX) } }
     var spotIndex by remember { mutableIntStateOf(0) }
-    if (spotIndex >= spotlight.size) spotIndex = 0
-    val spotItem = spotlight.getOrNull(spotIndex)
+    val spotItem by remember { derivedStateOf { spotlight.getOrNull(spotIndex) ?: spotlight.firstOrNull() } }
+    val hasSpotlight = spotlight.isNotEmpty()
+    // A fresh, shorter list can leave the index past its end: that shows the first slide.
+    fun slide() = if (spotIndex < spotlight.size) spotIndex else 0
+    fun stepSpotlight(by: Int) {
+        if (hasSpotlight) spotIndex = (slide() + by).mod(spotlight.size)
+    }
     var spotFocused by remember { mutableStateOf(false) }
     // On the spotlight's buttons the slide takes the whole screen, as on Google TV: the rows
     // below step away and the art shows in full. Read only in layers and drawing, so the
     // transition doesn't rebuild the screen.
-    val immersion by animateFloatAsState(if (spotFocused) 1f else 0f, tween(420, easing = FastOutSlowInEasing), label = "immersion")
+    val immersionAnim = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        snapshotFlow { spotFocused }.collectLatest { immersionAnim.animateTo(if (it) 1f else 0f, tween(420, easing = FastOutSlowInEasing)) }
+    }
+    val immersion by immersionAnim.asState()
 
     // Sections, top to bottom. The page isn't a scroll container: it glides so the focused
     // section sits at a fixed height, and what's above it fades away.
@@ -248,60 +267,73 @@ fun HomeScreen(vm: HomeViewModel) {
         if (state.continueWatching.isNotEmpty()) add("continue")
         state.rows.forEach { row -> repeat((row.items.size + 5) / 6) { add("row:${row.key}:$it") } }
     }
+    val currentOrder by rememberUpdatedState(order)
     var section by remember { mutableStateOf("apps") }
-    val atTop = section == "top" || section == "apps"
-    val focusedIndex = order.indexOf(section)
+    val atTop by remember { derivedStateOf { section == "top" || section == "apps" } }
     val sectionTops = remember { mutableStateMapOf<String, Float>() }
     var pageHeight by remember { mutableIntStateOf(0) }
     var viewportHeight by remember { mutableIntStateOf(0) }
     val offset = remember { Animatable(0f) }
-    LaunchedEffect(section, sectionTops[section], pageHeight, viewportHeight) {
-        val target = if (atTop) {
-            0f
-        } else {
-            val pivot = with(density) { RowPivot.toPx() }
-            val max = (pageHeight - viewportHeight).coerceAtLeast(0).toFloat()
-            ((sectionTops[section] ?: 0f) - pivot).coerceIn(0f, max)
-        }
-        offset.animateTo(target, tween(320, easing = FastOutSlowInEasing))
+    LaunchedEffect(density) {
+        val pivot = with(density) { RowPivot.toPx() }
+        snapshotFlow {
+            if (atTop) {
+                0f
+            } else {
+                val max = (pageHeight - viewportHeight).coerceAtLeast(0).toFloat()
+                ((sectionTops[section] ?: 0f) - pivot).coerceIn(0f, max)
+            }
+        }.collectLatest { offset.animateTo(it, tween(320, easing = FastOutSlowInEasing)) }
     }
 
     // The spotlight's art belongs to the top of the page: it fades out as soon as you head down
     // into the rows, so nothing sits behind them.
-    val backdropAlpha by animateFloatAsState(if (atTop) 1f else 0f, tween(300), label = "backdrop")
+    val backdropAlpha = remember { Animatable(1f) }
+    LaunchedEffect(Unit) {
+        snapshotFlow { atTop }.collectLatest { backdropAlpha.animateTo(if (it) 1f else 0f, tween(300)) }
+    }
 
     // The page takes a deep shade of the featured art. The fade is read only while drawing,
     // so it repaints the background without rebuilding the screen on every frame.
     var artColor by remember { mutableStateOf<Color?>(null) }
-    val background = animateColorAsState(
-        targetValue = if (spotItem != null) artColor ?: DuskTop else DuskTop,
-        animationSpec = tween(450),
-        label = "background",
-    )
+    val background = remember { ColorAnimatable(DuskTop) }
+    LaunchedEffect(Unit) {
+        snapshotFlow { artColor?.takeIf { spotItem != null } ?: DuskTop }.collectLatest { background.animateTo(it, tween(450)) }
+    }
 
-    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
 
     // Switched on again after standby mid-Live TV: start on Live TV, one OK away. The screen also
     // resumes while it's going off (TV Home is brought forward then), so wait for it to be on.
     var offerLiveTv by remember { mutableStateOf(false) }
     var liveTvFocused by remember { mutableStateOf(false) }
-    LaunchedEffect(lifecycleState, state.loaded) {
-        if (!liveTvAvailable || !state.loaded || !lifecycleState.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
-        val power = context.getSystemService(PowerManager::class.java)
-        repeat(10) { if (!power.isInteractive) delay(200) }
-        if (!power.isInteractive || !Freeplay.takeOnAtStandby(context)) return@LaunchedEffect
-        // After Home's own move to the first app has landed.
-        delay(400)
-        focusLater(LIVE_TV_KEY)
-        offerLiveTv = true
-        delay(10_000)
-        offerLiveTv = false
+    LaunchedEffect(lifecycle, state.loaded) {
+        if (!liveTvAvailable || !state.loaded) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val power = context.getSystemService(PowerManager::class.java)
+            repeat(10) { if (!power.isInteractive) delay(200) }
+            if (!power.isInteractive || !Freeplay.takeOnAtStandby(context)) return@repeatOnLifecycle
+            // After Home's own move to the first app has landed.
+            delay(400)
+            focusLater(LIVE_TV_KEY)
+            offerLiveTv = true
+            try {
+                delay(10_000)
+            } finally {
+                offerLiveTv = false
+            }
+        }
     }
-    LaunchedEffect(spotIndex, spotFocused, spotlight.size, atTop, moving, lifecycleState) {
-        // Holds still while you're on it or rearranging apps under it.
-        if (spotlight.size > 1 && !spotFocused && moving == null && atTop && lifecycleState.isAtLeast(Lifecycle.State.RESUMED)) {
-            delay(10_000)
-            spotIndex = (spotIndex + 1) % spotlight.size
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            // Holds still while you're on it or rearranging apps under it. A step by hand starts
+            // the ten seconds again.
+            snapshotFlow { spotIndex to (spotlight.size > 1 && !spotFocused && moving == null && atTop) }
+                .collectLatest { (_, free) ->
+                    if (!free) return@collectLatest
+                    delay(10_000)
+                    stepSpotlight(1)
+                }
         }
     }
 
@@ -507,7 +539,9 @@ fun HomeScreen(vm: HomeViewModel) {
     @Composable
     fun Section(key: String, content: @Composable ColumnScope.() -> Unit) {
         // Sections above the focused one step out of the way once you're below the top.
-        val above = !atTop && order.indexOf(key) in 0 until focusedIndex
+        val above by remember(key) {
+            derivedStateOf { !atTop && currentOrder.indexOf(key) in 0 until currentOrder.indexOf(section) }
+        }
         val alpha by animateFloatAsState(if (above) 0f else 1f, tween(200), label = "section")
         val stepsAside = key != "top"
         Column(
@@ -613,6 +647,49 @@ fun HomeScreen(vm: HomeViewModel) {
         }
     }
 
+    @Composable
+    fun SpotlightArt() {
+        Backdrop(
+            spotItem ?: return,
+            background = { background.value },
+            immersion = { immersion },
+            modifier = Modifier.graphicsLayer {
+                alpha = backdropAlpha.value
+                compositingStrategy = CompositingStrategy.ModulateAlpha
+            },
+            onArtColor = { artColor = it },
+        )
+    }
+
+    @Composable
+    fun SpotlightWords() {
+        val item = spotItem ?: return
+        Spotlight(
+            item = item,
+            appLabel = state.labels[item.packageName],
+            appIcon = state.icons[item.packageName],
+            index = slide(),
+            count = spotlight.size,
+            active = spotFocused,
+            focusRequester = requester(SPOT_KEY),
+            onFocus = { spotFocused = it },
+            onStep = ::stepSpotlight,
+            onPlay = { play(item) },
+            onMore = { details = item },
+            onLongClick = { spotlightMenu(item) },
+        )
+    }
+
+    @Composable
+    fun HintLine(modifier: Modifier) {
+        val hint = status ?: when {
+            moving != null -> "Use left and right to move it. Press OK when it's in place."
+            offerLiveTv && liveTvFocused -> "Live TV was on. Press OK to go back to it."
+            else -> tip
+        }
+        if (hint != null) Hint(hint, modifier)
+    }
+
     Box(
         Modifier
             .fillMaxSize()
@@ -623,18 +700,7 @@ fun HomeScreen(vm: HomeViewModel) {
         if (showAllApps) {
             AllAppsPage()
         } else {
-        if (spotItem != null) {
-            Backdrop(
-                spotItem,
-                background = { background.value },
-                immersion = { immersion },
-                modifier = Modifier.graphicsLayer {
-                    alpha = backdropAlpha
-                    compositingStrategy = CompositingStrategy.ModulateAlpha
-                },
-                onArtColor = { artColor = it },
-            )
-        }
+        SpotlightArt()
 
         Column(
             Modifier
@@ -650,7 +716,7 @@ fun HomeScreen(vm: HomeViewModel) {
                         .height(TopHeight),
                 ) {
                     TopBar(
-                        showClock = spotItem != null,
+                        showClock = hasSpotlight,
                         allAppsRequester = requester(ALL_APPS_KEY),
                         onSearch = { open(Intent(Intent.ACTION_ASSIST).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), "search") },
                         onAllApps = { openAllApps(ALL_APPS_KEY) },
@@ -668,24 +734,7 @@ fun HomeScreen(vm: HomeViewModel) {
                             .padding(start = EdgePad, bottom = 22.dp)
                             .graphicsLayer { translationY = immersion * 150.dp.toPx() },
                     ) {
-                        if (spotItem == null) {
-                            BigClock()
-                        } else {
-                            Spotlight(
-                                item = spotItem,
-                                appLabel = state.labels[spotItem.packageName],
-                                appIcon = state.icons[spotItem.packageName],
-                                index = spotIndex,
-                                count = spotlight.size,
-                                active = spotFocused,
-                                focusRequester = requester(SPOT_KEY),
-                                onFocus = { spotFocused = it },
-                                onStep = { spotIndex = (spotIndex + it).mod(spotlight.size) },
-                                onPlay = { play(spotItem) },
-                                onMore = { details = spotItem },
-                                onLongClick = { spotlightMenu(spotItem) },
-                            )
-                        }
+                        if (hasSpotlight) SpotlightWords() else BigClock()
                     }
                 }
             }
@@ -764,22 +813,16 @@ fun HomeScreen(vm: HomeViewModel) {
         }
         }
 
-        val hint = status ?: when {
-            moving != null -> "Use left and right to move it. Press OK when it's in place."
-            offerLiveTv && liveTvFocused -> "Live TV was on. Press OK to go back to it."
-            else -> tip
-        }
-        if (hint != null) {
-            Hint(
-                hint,
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 28.dp),
-            )
-        }
+        HintLine(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 28.dp),
+        )
     }
 
-    details?.let { item ->
+    @Composable
+    fun DetailsLayer() {
+        val item = details ?: return
         DetailsView(
             item = item,
             appLabel = state.labels[item.packageName].orEmpty(),
@@ -795,7 +838,11 @@ fun HomeScreen(vm: HomeViewModel) {
         )
     }
 
-    menu?.let { m ->
+    DetailsLayer()
+
+    @Composable
+    fun MenuLayer() {
+        val m = menu ?: return
         Dialog(
             onDismissRequest = { menu = null },
             properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -811,6 +858,8 @@ fun HomeScreen(vm: HomeViewModel) {
             }
         }
     }
+
+    MenuLayer()
 
     if (showHidden) {
         Dialog(
@@ -894,23 +943,37 @@ private fun Backdrop(item: ContentItem, background: () -> Color, immersion: () -
                 .fillMaxSize()
                 .drawBehind {
                     val bg = background()
+                    // Each fade covers only the part of the screen where it shows: filling the
+                    // clear rest as well costs this GPU a millisecond or two a frame.
+                    val side = size.width * 0.55f
                     drawRect(
                         Brush.horizontalGradient(
                             0f to bg.copy(alpha = 0.88f),
-                            0.28f to bg.copy(alpha = 0.55f),
-                            0.55f to Color.Transparent,
+                            0.28f / 0.55f to bg.copy(alpha = 0.55f),
+                            1f to bg.copy(alpha = 0f),
+                            endX = side,
                         ),
+                        size = Size(side, size.height),
                     )
                     // Full screen, the bottom only darkens enough to settle the picture's edge.
                     val full = immersion()
+                    val above = size.height * 0.17f
+                    drawRect(
+                        Brush.verticalGradient(0f to bg.copy(alpha = 0.7f), 1f to bg.copy(alpha = 0f), endY = above),
+                        size = Size(size.width, above),
+                    )
+                    val from = 0.48f + 0.3f * full
+                    val below = size.height * from
                     drawRect(
                         Brush.verticalGradient(
-                            0f to bg.copy(alpha = 0.7f),
-                            0.17f to Color.Transparent,
-                            (0.48f + 0.3f * full) to Color.Transparent,
-                            (0.6f + 0.3f * full) to bg.copy(alpha = 0.8f - 0.35f * full),
+                            0f to bg.copy(alpha = 0f),
+                            0.12f / (1f - from) to bg.copy(alpha = 0.8f - 0.35f * full),
                             1f to bg.copy(alpha = 1f - 0.45f * full),
+                            startY = below,
+                            endY = size.height,
                         ),
+                        topLeft = Offset(0f, below),
+                        size = Size(size.width, size.height - below),
                     )
                 },
         )

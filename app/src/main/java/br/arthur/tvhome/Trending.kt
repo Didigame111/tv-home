@@ -35,9 +35,29 @@ class TrendingRepository(private val context: Context) {
 
     fun isStale() = !cache.exists() || System.currentTimeMillis() - cache.lastModified() > MAX_AGE_MS
 
+    /** What [last] was worked out from: while it's the same, so is the answer. */
+    private data class Basis(val listed: Long, val part: Long, val today: Long, val services: Map<String, String>, val order: List<Int?>)
+
+    private var basis: Basis? = null
+    private var last = Discover()
+
+    /**
+     * What to show now. Every return to the home screen asks, and reading 400 titles takes this TV
+     * a good while, so the last answer stands until the lists, the time of day or the apps change.
+     */
     fun load(installed: Set<String>, appOrder: Map<String, Int>): Discover {
         val services = SERVICES.filterValues { it in installed }
         if (services.isEmpty()) return Discover()
+        fun now() = Basis(cache.lastModified(), dayPart(), LocalDate.now().toEpochDay(), services, services.values.map { appOrder[it] })
+        if (!isStale() && basis == now()) return last
+        return work(services, appOrder).also {
+            last = it
+            // An old list kept up while offline (or no list at all) is worked out afresh each time.
+            basis = if (isStale() || it == Discover()) null else now()
+        }
+    }
+
+    private fun work(services: Map<String, String>, appOrder: Map<String, Int>): Discover {
         // A list saved by an older version lacks the separate popular lists: fetch afresh.
         val raw = (if (isStale()) null else read()?.takeIf { it.has("popularMovies") })
             ?: fetchIfDue(services.keys)?.also { cache.writeText(it.toString()) }

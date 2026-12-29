@@ -3,6 +3,7 @@ package br.arthur.tvhome
 import android.content.Context
 import android.text.format.DateFormat
 import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -11,6 +12,8 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.layout.onPlaced
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
@@ -39,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -68,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
+import coil3.BitmapImage
 import coil3.compose.AsyncImage
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -154,6 +159,34 @@ private fun Modifier.moveKeys(active: Boolean, onMove: (Int) -> Unit, onDone: ()
     }
 }
 
+/**
+ * A card's focus: the ring, the growth and the label's fade. All of it is read only while
+ * drawing, so moving along a row redraws two cards and rebuilds none.
+ */
+private class Lift(private val scope: CoroutineScope) {
+    var focused by mutableStateOf(false)
+        private set
+
+    /** 0 at rest, 1 with focus (or while being moved). */
+    val amount = Animatable(0f)
+
+    fun focus(on: Boolean) {
+        if (on == focused) return
+        focused = on
+        raise(on)
+    }
+
+    fun raise(on: Boolean) {
+        scope.launch { amount.animateTo(if (on) 1f else 0f, tween(150)) }
+    }
+}
+
+@Composable
+private fun rememberLift(): Lift {
+    val scope = rememberCoroutineScope()
+    return remember { Lift(scope) }
+}
+
 private fun DrawScope.drawRing() {
     val stroke = 3.dp.toPx()
     drawRoundRect(
@@ -177,17 +210,9 @@ fun AppCard(
     onMove: (Int) -> Unit,
     onMoveDone: () -> Unit,
 ) {
-    var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(
-        targetValue = when {
-            moving -> 1.12f
-            focused -> 1.08f
-            else -> 1f
-        },
-        animationSpec = tween(150),
-        label = "scale",
-    )
-    val labelAlpha by animateFloatAsState(if (focused || moving) 1f else 0f, tween(150), label = "label")
+    val lift = rememberLift()
+    // Picked up to be moved, it grows a little more.
+    val carried by animateFloatAsState(if (moving) 0.04f else 0f, tween(150), label = "carried")
     val artHeight = artWidth * 9f / 16f
     // While being moved the card changes place but keeps focus, so nothing would scroll the
     // row after it. Each time it lands somewhere new, it asks to be shown.
@@ -205,7 +230,7 @@ fun AppCard(
                 .moveKeys(moving, onMove, onMoveDone)
                 .tvClickable(onClick, onLongClick)
                 .onFocusChanged {
-                    focused = it.isFocused
+                    lift.focus(it.isFocused)
                     if (it.isFocused) onFocused()
                 }
                 .focusRequester(focusRequester)
@@ -216,10 +241,11 @@ fun AppCard(
                 }
                 .size(artWidth + Ring * 2, artHeight + Ring * 2)
                 .graphicsLayer {
+                    val scale = 1f + 0.08f * lift.amount.value + carried
                     scaleX = scale
                     scaleY = scale
                 }
-                .drawBehind { if (focused || moving) drawRing() }
+                .drawBehind { if (lift.focused || moving) drawRing() }
                 .padding(Ring)
                 .clip(ArtShape)
                 .background(Tile),
@@ -258,7 +284,7 @@ fun AppCard(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier
                 .padding(start = Ring, top = 8.dp)
-                .graphicsLayer { alpha = labelAlpha },
+                .graphicsLayer { alpha = if (moving) 1f else lift.amount.value },
         )
     }
 }
@@ -299,9 +325,10 @@ fun ContentCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
-    var focused by remember { mutableStateOf(false) }
-    val scale by animateFloatAsState(if (focused) 1.06f else 1f, tween(150), label = "scale")
-    val labelAlpha by animateFloatAsState(if (focused) 1f else 0f, tween(150), label = "label")
+    val lift = rememberLift()
+    // Once solid art covers the tile, what's under it needn't be drawn any more.
+    val covered = remember(item.imageUri) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val artHeight = if (portrait) artWidth * 1.5f else artWidth * 9f / 16f
 
     Column(Modifier.width(artWidth + Ring * 2)) {
@@ -309,7 +336,7 @@ fun ContentCard(
             Modifier
                 .tvClickable(onClick, onLongClick)
                 .onFocusChanged {
-                    focused = it.isFocused
+                    lift.focus(it.isFocused)
                     if (it.isFocused) onFocused()
                 }
                 .focusRequester(focusRequester)
@@ -320,15 +347,16 @@ fun ContentCard(
                 }
                 .size(artWidth + Ring * 2, artHeight + Ring * 2)
                 .graphicsLayer {
+                    val scale = 1f + 0.06f * lift.amount.value
                     scaleX = scale
                     scaleY = scale
                 }
-                .drawBehind { if (focused) drawRing() }
+                .drawBehind { if (lift.focused) drawRing() }
                 .padding(Ring)
                 .clip(ArtShape)
-                .background(Tile),
+                .drawBehind { if (!covered.value) drawRect(Tile) },
         ) {
-            // Shows through only if the art is missing or still loading.
+            // Shows only if the art is missing or still loading.
             BasicText(
                 item.title,
                 style = TileText,
@@ -336,13 +364,20 @@ fun ContentCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(10.dp),
+                    .padding(10.dp)
+                    .drawWithContent { if (!covered.value) drawContent() },
             )
             AsyncImage(
                 model = item.imageUri,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 filterQuality = FilterQuality.Medium,
+                onSuccess = {
+                    if ((it.result.image as? BitmapImage)?.bitmap?.hasAlpha() == false) scope.launch {
+                        delay(300) // the art fades in over 220 ms
+                        covered.value = true
+                    }
+                },
                 modifier = Modifier.fillMaxSize(),
             )
                 // Which app it opens in, on a dark plate so it reads on any artwork.
@@ -379,7 +414,7 @@ fun ContentCard(
         Column(
             Modifier
                 .padding(start = Ring, top = 8.dp)
-                .graphicsLayer { alpha = labelAlpha },
+                .graphicsLayer { alpha = lift.amount.value },
         ) {
             BasicText(item.title, style = CardLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
             BasicText(detail.orEmpty(), style = CardDetail, maxLines = 1, overflow = TextOverflow.Ellipsis)

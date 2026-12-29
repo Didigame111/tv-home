@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.graphics.Bitmap
 import android.media.tv.TvContract
 import android.media.tv.TvInputInfo
@@ -13,6 +14,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.core.content.edit
 import androidx.core.graphics.drawable.toBitmap
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 data class TvApp(
     val packageName: String,
@@ -115,28 +121,33 @@ class AppRepository(private val context: Context) {
     private val pm: PackageManager = context.packageManager
 
     /** Decoded art by package, activity and install time, so a refresh only decodes what changed. */
-    private val artCache = HashMap<String, Art>()
+    private val artCache = ConcurrentHashMap<String, Art>()
 
     private class Art(val art: ImageBitmap, val isBanner: Boolean, val icon: ImageBitmap)
 
-    fun loadApps(): List<TvApp> {
+    suspend fun loadApps(): List<TvApp> {
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
-        val seen = HashSet<String>()
-        val apps = pm.queryIntentActivities(query, 0).mapNotNull { info ->
-            val activity = info.activityInfo
-            val pkg = activity.packageName
-            if (pkg in EXCLUDED || !seen.add(pkg)) return@mapNotNull null
-            // An app updating or uninstalling mid-scan can make its lookups throw; skip just that one.
-            runCatching {
-                val updated = runCatching { pm.getPackageInfo(pkg, 0).lastUpdateTime }.getOrDefault(0L)
-                val art = artCache.getOrPut("$pkg/${activity.name}@$updated") { loadArt(activity) }
-                TvApp(pkg, ComponentName(pkg, activity.name), info.loadLabel(pm).toString().trim(), art.art, art.isBanner, art.icon)
-            }.getOrNull()
+        val found = pm.queryIntentActivities(query, 0)
+            .filter { it.activityInfo.packageName !in EXCLUDED }
+            .distinctBy { it.activityInfo.packageName }
+        // The screen waits for these after a cold start, so the TV's four cores share the decoding.
+        val apps = coroutineScope {
+            val workers = Dispatchers.IO.limitedParallelism(4)
+            found.map { info -> async(workers) { loadApp(info) } }.awaitAll().filterNotNull()
         }
         val live = apps.mapTo(HashSet()) { "${it.packageName}/${it.component.className}" }
         artCache.keys.retainAll { key -> key.substringBeforeLast('@') in live }
         return apps
     }
+
+    /** Null for an app that's updating or uninstalling mid-scan: its lookups can throw. */
+    private fun loadApp(info: ResolveInfo): TvApp? = runCatching {
+        val activity = info.activityInfo
+        val pkg = activity.packageName
+        val updated = runCatching { pm.getPackageInfo(pkg, 0).lastUpdateTime }.getOrDefault(0L)
+        val art = artCache.getOrPut("$pkg/${activity.name}@$updated") { loadArt(activity) }
+        TvApp(pkg, ComponentName(pkg, activity.name), info.loadLabel(pm).toString().trim(), art.art, art.isBanner, art.icon)
+    }.getOrNull()
 
     private fun loadArt(activity: ActivityInfo): Art {
         val banner = runCatching { activity.loadBanner(pm) }.getOrNull()
