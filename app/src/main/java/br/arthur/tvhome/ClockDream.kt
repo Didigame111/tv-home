@@ -1,6 +1,7 @@
 package br.arthur.tvhome
 
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.os.Handler
@@ -108,9 +109,19 @@ class MinuteTicker(private val view: View, private val onMinute: () -> Unit) {
     }
 }
 
+/** A [TextView] cuts its shadow off in a straight line a little way out; this lets it fade away. */
+private class SoftText(context: Context) : TextView(context) {
+    override fun onDraw(canvas: Canvas) {
+        val words = layout ?: return
+        paint.color = currentTextColor
+        canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
+        words.draw(canvas)
+    }
+}
+
 /** The screensavers' clock: time over date, fading out and back in somewhere new. */
 class DriftingClock(private val context: Context, private val restAlpha: Float, shadow: Boolean) {
-    private val time = TextView(context).apply {
+    private val time = SoftText(context).apply {
         typeface = ResourcesCompat.getFont(context, R.font.instrument_serif)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 132f)
         setTextColor(0xFFF3EEE4.toInt())
@@ -119,7 +130,7 @@ class DriftingClock(private val context: Context, private val restAlpha: Float, 
         // Over a bright sky the words need a soft edge to stand out.
         if (shadow) setShadowLayer(dp(14).toFloat(), 0f, dp(2).toFloat(), 0x59000000)
     }
-    private val date = TextView(context).apply {
+    private val date = SoftText(context).apply {
         typeface = ResourcesCompat.getFont(context, R.font.figtree)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
         setTextColor(if (shadow) 0xFFE6E8F0.toInt() else 0xFFA9B0C8.toInt())
@@ -131,6 +142,8 @@ class DriftingClock(private val context: Context, private val restAlpha: Float, 
     val view = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         alpha = 0f
+        clipChildren = false
+        clipToPadding = false
         setPadding(edge, edge, edge, edge)
         // Kept as one picture on the GPU: the big soft-edged words are drawn once a minute, not
         // blurred and blended off-screen again on every frame of the sky behind them.
