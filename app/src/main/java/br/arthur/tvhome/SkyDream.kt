@@ -1,6 +1,7 @@
 package br.arthur.tvhome
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
@@ -20,7 +21,10 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
 import java.util.Calendar
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -254,10 +258,6 @@ class SkyView(context: Context) : View(context) {
     private val cloudPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val sunPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val starPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = dp(1.6f)
-        strokeCap = Paint.Cap.ROUND
-    }
     private val rect = RectF()
 
     private var lastFrame = 0L
@@ -385,8 +385,41 @@ class SkyView(context: Context) : View(context) {
 
     private val meteors = Array(14) { Meteor() }
     private var showerLevel = 0f
-    private val meteorGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
-    private val meteorCore = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val streakPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val streakArea = RectF()
+
+    /** Brightness across a streak: one plain, one a bright core in a glow three and a half times as wide. */
+    private val plainStreak = streak { 1f }
+    private val glowStreak = streak { across -> if (across < 1 / 3.5f) 1f else 95 / 255f }
+
+    /**
+     * A streak of light, brightening from its tail to its head, drawn once. Each meteor stretches
+     * and tints it, where a gradient would have to be built anew for each one on every frame.
+     */
+    private fun streak(brightness: (Float) -> Float): Bitmap {
+        val picture = Bitmap.createBitmap(64, 32, Bitmap.Config.ALPHA_8)
+        val canvas = Canvas(picture)
+        val along = intArrayOf(Color.TRANSPARENT, Color.WHITE, Color.TRANSPARENT)
+        val paint = Paint().apply { shader = LinearGradient(1f, 0f, 63f, 0f, along, floatArrayOf(0f, 0.95f, 1f), Shader.TileMode.CLAMP) }
+        // A clear edge all round, so it stays smooth when it's turned.
+        for (y in 2 until 30) {
+            paint.alpha = (brightness(abs(y + 0.5f - 16) / 14) * 255).toInt()
+            canvas.drawRect(1f, y.toFloat(), 63f, y + 1f, paint)
+        }
+        return picture
+    }
+
+    private fun drawStreak(canvas: Canvas, picture: Bitmap, x0: Float, y0: Float, x1: Float, y1: Float, width: Float, color: Int) {
+        val half = width / 2 * 16 / 14
+        streakPaint.color = color
+        streakArea.set(0f, -half, hypot(x1 - x0, y1 - y0), half)
+        canvas.save()
+        canvas.translate(x0, y0)
+        canvas.rotate(Math.toDegrees(atan2(y1 - y0, x1 - x0).toDouble()).toFloat())
+        canvas.drawBitmap(picture, null, streakArea, streakPaint)
+        canvas.restore()
+    }
+
     private val meteorHead = Paint(Paint.ANTI_ALIAS_FLAG)
 
     /** How busy the shower is at this minute of the day: 0 outside 23:00–00:00, 1 at its height. */
@@ -468,14 +501,7 @@ class SkyView(context: Context) : View(context) {
             val tx = hx - m.dx * tail
             val ty = hy - m.dy * tail
             val bright = (min(1f, p * 6f) * min(1f, (1f - p) * 3f) * vis).coerceIn(0f, 1f)
-            val shader = LinearGradient(tx, ty, hx, hy, Color.TRANSPARENT, SkyMoment.withAlpha(m.color, bright), Shader.TileMode.CLAMP)
-            meteorGlow.shader = shader
-            meteorGlow.strokeWidth = m.width * 3.5f
-            meteorGlow.alpha = 95
-            canvas.drawLine(tx, ty, hx, hy, meteorGlow)
-            meteorCore.shader = shader
-            meteorCore.strokeWidth = m.width
-            canvas.drawLine(tx, ty, hx, hy, meteorCore)
+            drawStreak(canvas, glowStreak, tx, ty, hx, hy, m.width * 3.5f, SkyMoment.withAlpha(m.color, bright))
             meteorHead.color = SkyMoment.withAlpha(Color.WHITE, bright)
             canvas.drawCircle(hx, hy, m.width * (if (m.fireball) 1.4f else 0.9f), meteorHead)
         } else {
@@ -483,10 +509,7 @@ class SkyView(context: Context) : View(context) {
             val f = 1f - (p - 1f) / linger
             val sx = m.x + m.dx * m.length * 0.2f
             val sy = m.y + m.dy * m.length * 0.2f
-            meteorGlow.shader = LinearGradient(sx, sy, hx, hy, Color.TRANSPARENT, SkyMoment.withAlpha(0xFF9CF0C0.toInt(), 0.35f * f * vis), Shader.TileMode.CLAMP)
-            meteorGlow.strokeWidth = m.width * 2.5f
-            meteorGlow.alpha = 255
-            canvas.drawLine(sx, sy, hx, hy, meteorGlow)
+            drawStreak(canvas, plainStreak, sx, sy, hx, hy, m.width * 2.5f, SkyMoment.withAlpha(0xFF9CF0C0.toInt(), 0.35f * f * vis))
         }
     }
 
@@ -516,8 +539,7 @@ class SkyView(context: Context) : View(context) {
         val tx = hx - shoot[2] * len
         val ty = hy - shoot[3] * len
         val fade = sin(PI.toFloat() * p) * starVis
-        trailPaint.shader = LinearGradient(tx, ty, hx, hy, Color.TRANSPARENT, SkyMoment.withAlpha(0xFFFFFFFF.toInt(), fade), Shader.TileMode.CLAMP)
-        canvas.drawLine(tx, ty, hx, hy, trailPaint)
+        drawStreak(canvas, plainStreak, tx, ty, hx, hy, dp(1.6f), SkyMoment.withAlpha(Color.WHITE, fade))
     }
 
     private companion object {

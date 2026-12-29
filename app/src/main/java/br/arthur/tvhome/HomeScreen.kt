@@ -1,10 +1,12 @@
 package br.arthur.tvhome
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.Crossfade
@@ -96,11 +98,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import coil3.ImageLoader
+import coil3.SingletonImageLoader
 import coil3.compose.AsyncImage
 import coil3.compose.setSingletonImageLoaderFactory
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
+import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.request.crossfade
 import coil3.toBitmap
@@ -591,7 +596,7 @@ fun HomeScreen(vm: HomeViewModel) {
                         artWidth = if (portrait) PosterWidth else CardWidth,
                         portrait = portrait,
                         detail = detail(item),
-                        badge = state.icons[item.packageName],
+                        badge = state.badges[item.packageName],
                         focusRequester = requester(item.key),
                         onFocused = { focusedKey[0] = item.key },
                         onClick = { play(item) },
@@ -795,7 +800,7 @@ fun HomeScreen(vm: HomeViewModel) {
                                             artWidth = PosterWidth,
                                             portrait = true,
                                             detail = "On ${state.labels[item.packageName].orEmpty()}",
-                                            badge = state.icons[item.packageName],
+                                            badge = state.badges[item.packageName],
                                             focusRequester = requester(item.key),
                                             onFocused = { focusedKey[0] = item.key },
                                             onClick = { play(item) },
@@ -998,23 +1003,25 @@ private fun FadingArt(uri: String?, onShade: (Color) -> Unit, modifier: Modifier
         over = uri
         fade.snapTo(0f)
     }
+    // Decoded straight into graphics memory, off the main thread: a picture this size kept in
+    // ordinary memory costs a dropped frame or two when it's first drawn.
     fun request(data: String?) = ImageRequest.Builder(context)
         .data(data)
         // Drawn ~1600 px wide; a little soft under the fades is worth the memory on a 1.8 GB TV.
         .size(1280, 720) // it fills the screen now
-        .allowHardware(false) // read back for the page colour
         .crossfade(false)
         .build()
+    val underRequest = remember(under) { under?.let(::request) }
+    val overRequest = remember(over) { request(over) }
     Box(modifier) {
-        under?.let { AsyncImage(request(it), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
+        underRequest?.let { AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
         AsyncImage(
-            model = request(over),
+            model = overRequest,
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            onSuccess = { s ->
-                val art = s.result.image.toBitmap()
+            onSuccess = {
                 scope.launch {
-                    launch { onShade(withContext(Dispatchers.Default) { shadeOf(art) }) }
+                    launch { shadeOf(context, overRequest.data)?.let(onShade) }
                     fade.animateTo(1f, tween(320))
                     under = null
                 }
@@ -1027,6 +1034,22 @@ private fun FadingArt(uri: String?, onShade: (Color) -> Unit, modifier: Modifier
                 },
         )
     }
+}
+
+/** Shades already worked out: the slides come round again. */
+private val shades = LruCache<Any, Color>(SPOTLIGHT_MAX * 2)
+
+/** The page colour for [art], from a tiny copy of it: the one on screen can't be read back. */
+private suspend fun shadeOf(context: Context, art: Any): Color? {
+    shades[art]?.let { return it }
+    val request = ImageRequest.Builder(context)
+        .data(art)
+        .size(48, 27)
+        .allowHardware(false)
+        .memoryCachePolicy(CachePolicy.DISABLED)
+        .build()
+    val small = (SingletonImageLoader.get(context).execute(request) as? SuccessResult)?.image?.toBitmap() ?: return null
+    return withContext(Dispatchers.Default) { shadeOf(small) }.also { shades.put(art, it) }
 }
 
 /** A deep, quiet version of the art's average colour, for the page behind it. */

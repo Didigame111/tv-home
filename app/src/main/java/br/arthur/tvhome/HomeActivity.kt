@@ -16,6 +16,7 @@ import kotlin.concurrent.thread
 
 class HomeActivity : ComponentActivity() {
     private val vm: HomeViewModel by viewModels()
+    private var refreshed = false
 
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = vm.refresh()
@@ -26,6 +27,9 @@ class HomeActivity : ComponentActivity() {
         // The home screen is never see-through. An opaque window lets the TV's display hardware
         // scale it to the 4K panel instead of the GPU blending it on every frame.
         window.setFormat(PixelFormat.OPAQUE)
+        // Loading starts now, while Compose builds its first frame, rather than after it.
+        vm.refresh()
+        refreshed = true
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
@@ -46,7 +50,8 @@ class HomeActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        vm.refresh()
+        if (!refreshed) vm.refresh()
+        refreshed = false
         // Back from Live TV: switch Google TV off again so Home stays with TV Home.
         if (Freeplay.opening || CrashGuard.recentlyHandedBack(this)) return
         FreeplayWatcher.stop(this)

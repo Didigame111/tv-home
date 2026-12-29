@@ -2,8 +2,8 @@
 
 # TV Home
 
-An ad-free home screen for the living-room TV: a TCL Google TV (G10 platform, Android 12,
-1.8 GB RAM), reached over network adb (`adb mdns services` finds it). It replaces Google
+An ad-free home screen for the living-room TV: a TCL Google TV (G10 platform, Android 14
+since late 2026, 1.8 GB RAM), reached over network adb (`adb mdns services` finds it). It replaces Google
 TV's home and keeps what that home did well, without the sponsored content.
 
 - **Top bar**: Search (Assistant), All apps, Live TV (Google TV Freeplay), Inputs (Antenna and
@@ -41,8 +41,8 @@ TV's home and keeps what that home did well, without the sponsored content.
   meteors fanning out from one point, in bursts, with the odd fireball), and lamps light up in
   the valley (most go out between 21:30 and 01:30). Clouds drift by, and the hills are a new range every day. **Clock** is the
   original: the time on black. Hold OK on the Settings button to switch between them or preview
-  either. The Sky repaints its slow parts every two seconds and draws at 15 fps (about 30
-  while a shooting star crosses and through the meteor shower).
+  either. The clock keeps clear of the sun and moon. The Sky draws at 15 fps (about 30 while a
+  shooting star crosses and through the meteor shower).
 
 The page is not a scroll container: a Column translated on the GPU, so the focused row glides
 to a fixed height and the sections above it fade out. The background tint is read only at draw
@@ -53,6 +53,27 @@ with 48 dp sides and 27 dp top, the Android TV safe area.
 Content comes from the system TV provider (`READ_TV_LISTINGS`). Rows from TCL's browser,
 Google's movie store and TCL's promo customizer are blocked, and only "continue" and
 "next episode" entries count as Continue watching.
+
+## Keeping it smooth
+
+The TV's graphics chip is the limit, not its processor: filling the 1080p screen once takes about
+half of a 60 fps frame. So the home screen paints as little as it can.
+
+- **A focus move repaints two cards, not the screen.** Compose needs help with that. What grows
+  sits *inside* the focusable element (`Lifted`), because Compose treats a focusable element's
+  change of scale as a change of place and repaints everything. And each card is drawn inside an
+  Android `RenderNode` with firm edges (`repaintsAlone`), because Android can't tell how far a
+  Compose layer draws and assumes the whole screen. To check it, record a Perfetto trace of the
+  `gfx` category and look at the rectangle in RenderThread's `Drawing …` slices.
+- **Nothing that changes with every press is read in `HomeScreen` itself**, only in effects, in
+  drawing, or in small composables of their own, so a press never rebuilds the rows.
+- **The Sky's slow parts are painted on a thread of their own** (`SkyScene.kt`): the sky and hills
+  into pictures every 10 seconds, the stars' places every 2. The view only copies them, and draws
+  all the stars in one go. `SkyMoment` holds the arithmetic for a time of day and has unit tests.
+- **After a cold start** the apps on screen are decoded first and the rest while you look at them.
+
+Frame times swing with whatever else the TV is doing, so compare two builds back to back. A
+system update recompiles apps more lightly: run the `cmd package compile` line below again.
 
 ## Reliability
 
@@ -87,8 +108,9 @@ Freeplay is open:
    almost every time). Leaving Live TV with Home first means the screen starts on the apps as usual.
 4. `BootReceiver` switches it off if the TV was powered down mid-Freeplay, and restarts the
    watcher if TV Home is updated mid-Freeplay. TCL's firmware only delivers those broadcasts
-   with its auto-start op (`cmd appops set br.arthur.tvhome APP_AUTO_START allow`, done by
-   `debloat.sh`). If Android kills the watcher, it restarts and carries on.
+   with its auto-start op (`cmd appops set br.arthur.tvhome AUTO_START allow`, done by
+   `debloat.sh`; it was called `APP_AUTO_START` before Android 14, and that grant didn't carry
+   over). If Android kills the watcher, it restarts and carries on.
 
 The first Live TV press makes the TV ask "Allow USB debugging?" for TV Home's own key
 (already allowed on this TV). Network debugging must stay on in Developer options.
@@ -101,7 +123,7 @@ adb connect <tv-ip>:5555        # `adb mdns services` lists it
 adb install -r app/build/outputs/apk/release/app-release.apk
 adb shell pm grant br.arthur.tvhome android.permission.READ_TV_LISTINGS
 adb shell pm grant br.arthur.tvhome android.permission.WRITE_SECURE_SETTINGS   # screensaver switch
-adb shell cmd appops set br.arthur.tvhome APP_AUTO_START allow
+adb shell cmd appops set br.arthur.tvhome AUTO_START allow   # APP_AUTO_START before Android 14
 adb shell cmd package compile -m speed -f br.arthur.tvhome
 ```
 

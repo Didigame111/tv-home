@@ -1,6 +1,8 @@
 package br.arthur.tvhome
 
 import android.content.Context
+import android.graphics.RenderNode
+import android.os.Build
 import android.text.format.DateFormat
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.animation.core.Animatable
@@ -19,6 +21,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -49,13 +52,16 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Canvas
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.draw
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.graphics.SolidColor
@@ -77,6 +83,7 @@ import coil3.compose.AsyncImage
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /** Space around each card for the focus ring, so focusing never shifts the layout. */
 val Ring = 6.dp
@@ -84,8 +91,12 @@ private val ArtShape = RoundedCornerShape(9.dp)
 private val Quiet = Color.White.copy(alpha = 0.12f)
 
 /** Top-bar buttons sit over artwork that can be anything from black to white: dark glass with a hairline reads on both. */
-private val Glass = Color(0xFF0E1222).copy(alpha = 0.62f)
+internal val Glass = Color(0xFF0E1222).copy(alpha = 0.62f)
 private val GlassEdge = Color.White.copy(alpha = 0.18f)
+
+/** The badge on a card: the app's icon on a square of dark glass. Drawn once, by [AppRepository]. */
+val BadgePlate = 36.dp
+val BadgeIcon = 28.dp
 
 private class Press {
     var down = false
@@ -187,6 +198,67 @@ private fun rememberLift(): Lift {
     return remember { Lift(scope) }
 }
 
+/** Room around a card for it to grow into: [repaintsAlone] cuts off anything past this. */
+private val GrowRoom = 12.dp
+
+/**
+ * Keeps a card's animation to the card's part of the screen. Android repaints only what changed,
+ * but it can't tell how far a Compose layer draws, so it takes any change in one to be the whole
+ * screen: about 8 ms of a 16 ms frame here. Drawn inside a node with firm edges, a card that
+ * grows repaints itself and nothing else.
+ */
+@Composable
+private fun Modifier.repaintsAlone(): Modifier {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return this
+    val node = remember { RenderNode("card") }
+    return drawWithContent {
+        val screen = drawContext.canvas.nativeCanvas
+        if (!screen.isHardwareAccelerated) {
+            drawContent()
+            return@drawWithContent
+        }
+        val room = GrowRoom.roundToPx()
+        node.setPosition(-room, -room, size.width.roundToInt() + room, size.height.roundToInt() + room)
+        val recording = node.beginRecording()
+        try {
+            recording.translate(room.toFloat(), room.toFloat())
+            draw(this, layoutDirection, Canvas(recording), size) { this@drawWithContent.drawContent() }
+        } finally {
+            node.endRecording()
+        }
+        screen.drawRenderNode(node)
+    }
+}
+
+/**
+ * What grows and gets the ring when its card has focus. It sits inside the focusable part, not on
+ * it: Compose takes a focusable element's change of scale for a change of place and repaints the
+ * whole screen on every frame of it. A layer inside only repaints the card.
+ */
+@Composable
+private fun Lifted(lift: Lift, growth: Float, moving: Boolean, content: @Composable BoxScope.() -> Unit) {
+    // Picked up to be moved, it grows a little more.
+    val carried by animateFloatAsState(if (moving) 0.04f else 0f, tween(150), label = "carried")
+    Box(
+        Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val scale = 1f + growth * lift.amount.value + carried
+                scaleX = scale
+                scaleY = scale
+            },
+    ) {
+        // Always there, and shown by its layer alone, so taking focus records nothing anew.
+        Box(
+            Modifier
+                .matchParentSize()
+                .graphicsLayer { alpha = if (lift.focused || moving) 1f else 0f }
+                .drawBehind { drawRing() },
+        )
+        content()
+    }
+}
+
 private fun DrawScope.drawRing() {
     val stroke = 3.dp.toPx()
     drawRoundRect(
@@ -211,8 +283,6 @@ fun AppCard(
     onMoveDone: () -> Unit,
 ) {
     val lift = rememberLift()
-    // Picked up to be moved, it grows a little more.
-    val carried by animateFloatAsState(if (moving) 0.04f else 0f, tween(150), label = "carried")
     val artHeight = artWidth * 9f / 16f
     // While being moved the card changes place but keeps focus, so nothing would scroll the
     // row after it. Each time it lands somewhere new, it asks to be shown.
@@ -221,6 +291,7 @@ fun AppCard(
 
     Column(
         Modifier
+            .repaintsAlone()
             .width(artWidth + Ring * 2)
             .bringIntoViewRequester(bringIntoView)
             .onPlaced { if (moving) scope.launch { bringIntoView.bringIntoView() } },
@@ -239,41 +310,42 @@ fun AppCard(
                     contentDescription = app.label
                     role = Role.Button
                 }
-                .size(artWidth + Ring * 2, artHeight + Ring * 2)
-                .graphicsLayer {
-                    val scale = 1f + 0.08f * lift.amount.value + carried
-                    scaleX = scale
-                    scaleY = scale
-                }
-                .drawBehind { if (lift.focused || moving) drawRing() }
-                .padding(Ring)
-                .clip(ArtShape)
-                .background(Tile),
+                .size(artWidth + Ring * 2, artHeight + Ring * 2),
         ) {
-            if (app.isBanner) {
-                Image(
-                    bitmap = app.art,
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                    filterQuality = FilterQuality.Medium,
-                )
-            } else {
-                // No TV banner: the app's icon and name on a plain tile.
-                Row(
+            Lifted(lift, 0.08f, moving) {
+                Box(
                     Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(Ring)
+                        .clip(ArtShape)
+                        .background(Tile),
                 ) {
-                    Image(
-                        bitmap = app.art,
-                        contentDescription = null,
-                        modifier = Modifier.size(artHeight * 0.5f),
-                        filterQuality = FilterQuality.Medium,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    BasicText(app.label, style = TileText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    if (app.isBanner) {
+                        Image(
+                            bitmap = app.art,
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                            filterQuality = FilterQuality.Medium,
+                        )
+                    } else {
+                        // No TV banner: the app's icon and name on a plain tile.
+                        Row(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Image(
+                                bitmap = app.art,
+                                contentDescription = null,
+                                modifier = Modifier.size(artHeight * 0.5f),
+                                filterQuality = FilterQuality.Medium,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            BasicText(app.label, style = TileText, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                 }
             }
         }
@@ -331,7 +403,7 @@ fun ContentCard(
     val scope = rememberCoroutineScope()
     val artHeight = if (portrait) artWidth * 1.5f else artWidth * 9f / 16f
 
-    Column(Modifier.width(artWidth + Ring * 2)) {
+    Column(Modifier.repaintsAlone().width(artWidth + Ring * 2)) {
         Box(
             Modifier
                 .tvClickable(onClick, onLongClick)
@@ -345,70 +417,62 @@ fun ContentCard(
                     contentDescription = item.title
                     role = Role.Button
                 }
-                .size(artWidth + Ring * 2, artHeight + Ring * 2)
-                .graphicsLayer {
-                    val scale = 1f + 0.06f * lift.amount.value
-                    scaleX = scale
-                    scaleY = scale
-                }
-                .drawBehind { if (lift.focused) drawRing() }
-                .padding(Ring)
-                .clip(ArtShape)
-                .drawBehind { if (!covered.value) drawRect(Tile) },
+                .size(artWidth + Ring * 2, artHeight + Ring * 2),
         ) {
-            // Shows only if the art is missing or still loading.
-            BasicText(
-                item.title,
-                style = TileText,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(10.dp)
-                    .drawWithContent { if (!covered.value) drawContent() },
-            )
-            AsyncImage(
-                model = item.imageUri,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                filterQuality = FilterQuality.Medium,
-                onSuccess = {
-                    if ((it.result.image as? BitmapImage)?.bitmap?.hasAlpha() == false) scope.launch {
-                        delay(300) // the art fades in over 220 ms
-                        covered.value = true
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-            )
-                // Which app it opens in, on a dark plate so it reads on any artwork.
-            if (badge != null) {
+            Lifted(lift, 0.06f, moving = false) {
                 Box(
                     Modifier
-                        .align(Alignment.TopStart)
-                        .padding(6.dp)
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(Glass),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxSize()
+                        .padding(Ring)
+                        .clip(ArtShape)
+                        .drawBehind { if (!covered.value) drawRect(Tile) },
                 ) {
-                    Image(
-                        bitmap = badge,
-                        contentDescription = null,
-                        filterQuality = FilterQuality.Medium,
+                    // Shows only if the art is missing or still loading.
+                    BasicText(
+                        item.title,
+                        style = TileText,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
-                            .size(28.dp)
-                            .clip(RoundedCornerShape(6.dp)),
+                            .align(Alignment.BottomStart)
+                            .padding(10.dp)
+                            .drawWithContent { if (!covered.value) drawContent() },
                     )
+                    AsyncImage(
+                        model = item.imageUri,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        filterQuality = FilterQuality.Medium,
+                        onSuccess = {
+                            if ((it.result.image as? BitmapImage)?.bitmap?.hasAlpha() == false) scope.launch {
+                                delay(300) // the art fades in over 220 ms
+                                covered.value = true
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    // Which app it opens in, on a dark plate so it reads on any artwork.
+                    if (badge != null) {
+                        Image(
+                            bitmap = badge,
+                            contentDescription = null,
+                            filterQuality = FilterQuality.Medium,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(6.dp)
+                                .size(BadgePlate),
+                        )
+                    }
+                    item.progress?.let {
+                        ProgressBar(
+                            it,
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                                .fillMaxWidth(),
+                        )
+                    }
                 }
-            }
-            item.progress?.let {
-                ProgressBar(
-                    it,
-                    Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
-                        .fillMaxWidth(),
-                )
             }
         }
         Column(
