@@ -252,7 +252,8 @@ fun HomeScreen(vm: HomeViewModel) {
     // A fresh, shorter list can leave the index past its end: that shows the first slide.
     fun slide() = if (spotIndex < spotlight.size) spotIndex else 0
     fun stepSpotlight(by: Int) {
-        if (hasSpotlight) spotIndex = (slide() + by).mod(spotlight.size)
+        // Not hasSpotlight: a long-running effect would go on using the value it started with.
+        if (spotlight.isNotEmpty()) spotIndex = (slide() + by).mod(spotlight.size)
     }
     var spotFocused by remember { mutableStateOf(false) }
     // On the spotlight's buttons the slide takes the whole screen, as on Google TV: the rows
@@ -543,24 +544,26 @@ fun HomeScreen(vm: HomeViewModel) {
 
     @Composable
     fun Section(key: String, content: @Composable ColumnScope.() -> Unit) {
-        // Sections above the focused one step out of the way once you're below the top.
-        val above by remember(key) {
-            derivedStateOf { !atTop && currentOrder.indexOf(key) in 0 until currentOrder.indexOf(section) }
+        Apart {
+            // Sections above the focused one step out of the way once you're below the top.
+            val above by remember(key) {
+                derivedStateOf { !atTop && currentOrder.indexOf(key) in 0 until currentOrder.indexOf(section) }
+            }
+            val alpha by animateFloatAsState(if (above) 0f else 1f, tween(200), label = "section")
+            val stepsAside = key != "top"
+            Column(
+                Modifier
+                    .onPlaced { sectionTops[key] = it.positionInParent().y }
+                    .onFocusChanged { if (it.hasFocus) section = key }
+                    .graphicsLayer {
+                        // Everything below the spotlight fades and drifts down while it's full screen.
+                        this.alpha = alpha * (if (stepsAside) 1f - immersion else 1f)
+                        translationY = if (stepsAside) immersion * 90.dp.toPx() else 0f
+                        compositingStrategy = CompositingStrategy.ModulateAlpha
+                    },
+                content = content,
+            )
         }
-        val alpha by animateFloatAsState(if (above) 0f else 1f, tween(200), label = "section")
-        val stepsAside = key != "top"
-        Column(
-            Modifier
-                .onPlaced { sectionTops[key] = it.positionInParent().y }
-                .onFocusChanged { if (it.hasFocus) section = key }
-                .graphicsLayer {
-                    // Everything below the spotlight fades and drifts down while it's full screen.
-                    this.alpha = alpha * (if (stepsAside) 1f - immersion else 1f)
-                    translationY = if (stepsAside) immersion * 90.dp.toPx() else 0f
-                    compositingStrategy = CompositingStrategy.ModulateAlpha
-                },
-            content = content,
-        )
     }
 
     @Composable
@@ -654,45 +657,51 @@ fun HomeScreen(vm: HomeViewModel) {
 
     @Composable
     fun SpotlightArt() {
-        Backdrop(
-            spotItem ?: return,
-            background = { background.value },
-            immersion = { immersion },
-            modifier = Modifier.graphicsLayer {
-                alpha = backdropAlpha.value
-                compositingStrategy = CompositingStrategy.ModulateAlpha
-            },
-            onArtColor = { artColor = it },
-        )
+        Apart {
+            Backdrop(
+                spotItem ?: return@Apart,
+                background = { background.value },
+                immersion = { immersion },
+                modifier = Modifier.graphicsLayer {
+                    alpha = backdropAlpha.value
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                },
+                onArtColor = { artColor = it },
+            )
+        }
     }
 
     @Composable
     fun SpotlightWords() {
-        val item = spotItem ?: return
-        Spotlight(
-            item = item,
-            appLabel = state.labels[item.packageName],
-            appIcon = state.icons[item.packageName],
-            index = slide(),
-            count = spotlight.size,
-            active = spotFocused,
-            focusRequester = requester(SPOT_KEY),
-            onFocus = { spotFocused = it },
-            onStep = ::stepSpotlight,
-            onPlay = { play(item) },
-            onMore = { details = item },
-            onLongClick = { spotlightMenu(item) },
-        )
+        Apart {
+            val item = spotItem ?: return@Apart
+            Spotlight(
+                item = item,
+                appLabel = state.labels[item.packageName],
+                appIcon = state.icons[item.packageName],
+                index = slide(),
+                count = spotlight.size,
+                active = spotFocused,
+                focusRequester = requester(SPOT_KEY),
+                onFocus = { spotFocused = it },
+                onStep = ::stepSpotlight,
+                onPlay = { play(item) },
+                onMore = { details = item },
+                onLongClick = { spotlightMenu(item) },
+            )
+        }
     }
 
     @Composable
     fun HintLine(modifier: Modifier) {
-        val hint = status ?: when {
-            moving != null -> "Use left and right to move it. Press OK when it's in place."
-            offerLiveTv && liveTvFocused -> "Live TV was on. Press OK to go back to it."
-            else -> tip
+        Apart {
+            val hint = status ?: when {
+                moving != null -> "Use left and right to move it. Press OK when it's in place."
+                offerLiveTv && liveTvFocused -> "Live TV was on. Press OK to go back to it."
+                else -> tip
+            }
+            if (hint != null) Hint(hint, modifier)
         }
-        if (hint != null) Hint(hint, modifier)
     }
 
     Box(
@@ -827,39 +836,43 @@ fun HomeScreen(vm: HomeViewModel) {
 
     @Composable
     fun DetailsLayer() {
-        val item = details ?: return
-        DetailsView(
-            item = item,
-            appLabel = state.labels[item.packageName].orEmpty(),
-            appIcon = state.icons[item.packageName],
-            onWatch = {
-                details = null
-                play(item)
-            },
-            onClose = {
-                details = null
-                focusLater(SPOT_KEY)
-            },
-        )
+        Apart {
+            val item = details ?: return@Apart
+            DetailsView(
+                item = item,
+                appLabel = state.labels[item.packageName].orEmpty(),
+                appIcon = state.icons[item.packageName],
+                onWatch = {
+                    details = null
+                    play(item)
+                },
+                onClose = {
+                    details = null
+                    focusLater(SPOT_KEY)
+                },
+            )
+        }
     }
 
     DetailsLayer()
 
     @Composable
     fun MenuLayer() {
-        val m = menu ?: return
-        Dialog(
-            onDismissRequest = { menu = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            val first = remember { FocusRequester() }
-            MenuPanel(m, first) { action ->
-                menu = null
-                action()
-            }
-            LaunchedEffect(Unit) {
-                withFrameNanos { }
-                runCatching { first.requestFocus() }
+        Apart {
+            val m = menu ?: return@Apart
+            Dialog(
+                onDismissRequest = { menu = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                val first = remember { FocusRequester() }
+                MenuPanel(m, first) { action ->
+                    menu = null
+                    action()
+                }
+                LaunchedEffect(Unit) {
+                    withFrameNanos { }
+                    runCatching { first.requestFocus() }
+                }
             }
         }
     }
@@ -907,6 +920,13 @@ fun HomeScreen(vm: HomeViewModel) {
         }
     }
 }
+
+/**
+ * Rebuilds on its own when something read in [content] changes. A composable written inside
+ * another one doesn't: what it reads counts as read by the function around it.
+ */
+@Composable
+private fun Apart(content: @Composable () -> Unit) = content()
 
 /** Where focus should land once [pkg] leaves its row: the next app, else the previous one. */
 private fun neighbour(s: HomeState, pkg: String): String? {
@@ -1012,7 +1032,8 @@ private fun FadingArt(uri: String?, onShade: (Color) -> Unit, modifier: Modifier
         .crossfade(false)
         .build()
     val underRequest = remember(under) { under?.let(::request) }
-    val overRequest = remember(over) { request(over) }
+    val shown = over
+    val overRequest = remember(shown) { request(shown) }
     Box(modifier) {
         underRequest?.let { AsyncImage(it, null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()) }
         AsyncImage(
@@ -1021,7 +1042,11 @@ private fun FadingArt(uri: String?, onShade: (Color) -> Unit, modifier: Modifier
             contentScale = ContentScale.Crop,
             onSuccess = {
                 scope.launch {
-                    launch { shadeOf(context, overRequest.data)?.let(onShade) }
+                    launch {
+                        val shade = shadeOf(context, overRequest.data) ?: return@launch
+                        // A slower answer for a slide already passed mustn't win.
+                        if (over == shown) onShade(shade)
+                    }
                     fade.animateTo(1f, tween(320))
                     under = null
                 }

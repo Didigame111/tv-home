@@ -103,9 +103,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 apps = withContext(Dispatchers.IO) { repo.loadApps(found) }
                 firstLook = false
-                // Trending comes from a file most of the time. When it has to come from the
-                // network, everything else goes on screen without waiting for it.
-                if (!cold || trending.isStale()) publish()
+                publish() // without waiting for Trending, which may have to come from the network
                 withContext(Dispatchers.IO) {
                     val order = arrange().toList().flatten().withIndex().associate { (i, a) -> a.packageName to i }
                     shownPart = trending.dayPart()
