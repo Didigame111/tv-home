@@ -2,15 +2,18 @@ package br.arthur.tvhome
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
+import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -19,13 +22,13 @@ import android.widget.FrameLayout
 import java.util.Calendar
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
-import kotlin.math.sqrt
 import kotlin.random.Random
 
 /** The Sky screensaver: hills under a sky that follows the time of day, with the clock above. */
@@ -49,19 +52,13 @@ class SkySaver(context: Context) : Saver {
     }
 
     private fun place(w: Int, h: Int): Pair<Float, Float> {
-        val margin = clock.dp(56)
-        val maxX = (view.width - w - margin).coerceAtLeast(margin + 1)
-        val maxY = (view.height * 0.52f - h).toInt().coerceAtLeast(margin + 1)
-        val avoid = sky.bodies()
-        var best = margin.toFloat() to margin.toFloat()
-        for (i in 0 until 16) {
-            val x = Random.nextInt(margin, maxX).toFloat()
-            val y = Random.nextInt(margin, maxY).toFloat()
-            best = x to y
-            val box = RectF(x, y, x + w, y + h)
-            if (avoid.none { RectF.intersects(it, box) }) break
-        }
-        return best
+        val margin = clock.dp(56).toFloat()
+        return clearSpot(
+            w.toFloat(), h.toFloat(),
+            left = margin, top = margin,
+            right = view.width - margin, bottom = view.height * 0.52f,
+            avoid = sky.bodies(),
+        )
     }
 
     override fun start() {
@@ -75,6 +72,45 @@ class SkySaver(context: Context) : Saver {
     }
 }
 
+/** A rectangle to keep clear of. Plain numbers, so [clearSpot] can be tested off the device. */
+class Zone(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+/**
+ * A random spot for a [w] x [h] block inside the given bounds, clear of everything in [avoid].
+ * With the sun and moon both up there may be no such spot: then it's the one covering them least.
+ */
+fun clearSpot(
+    w: Float, h: Float, left: Float, top: Float, right: Float, bottom: Float,
+    avoid: List<Zone>, random: Random = Random,
+): Pair<Float, Float> {
+    val roomX = (right - left - w).coerceAtLeast(0f)
+    val roomY = (bottom - top - h).coerceAtLeast(0f)
+    // Every spot on a fine grid, nudged at random so it doesn't always land on the same lines.
+    val columns = 40
+    val rows = 8
+    val nudgeX = random.nextFloat()
+    val nudgeY = random.nextFloat()
+    var best = left to top
+    var least = Float.MAX_VALUE
+    var ties = 0
+    for (i in 0 until columns) for (j in 0 until rows) {
+        val x = left + roomX * (i + nudgeX) / columns
+        val y = top + roomY * (j + nudgeY) / rows
+        var covered = 0f
+        for (z in avoid) {
+            covered += (min(x + w, z.right) - max(x, z.left)).coerceAtLeast(0f) *
+                (min(y + h, z.bottom) - max(y, z.top)).coerceAtLeast(0f)
+        }
+        if (covered < least) {
+            least = covered
+            ties = 0
+        }
+        // Each of the equally good spots is as likely as the others.
+        if (covered == least && random.nextInt(++ties) == 0) best = x to y
+    }
+    return best
+}
+
 /**
  * A window onto hills under the real sky. The sun crosses from 6:30 to 18:30, dawn and dusk warm
  * the horizon, and at night the stars come out and wheel slowly round the pole, the moon shows
@@ -82,395 +118,247 @@ class SkySaver(context: Context) : Saver {
  * out late at night, and come back on before dawn). From 23:00 to midnight there's a meteor
  * shower. Clouds drift across all day.
  *
- * Kept cheap for the TV: the sky and the hills are repainted into bitmaps every couple of seconds,
- * clouds are pre-blurred masks, and frames come at 15 fps (about 30 while a shooting star crosses
+ * Kept cheap for the TV. [SkyScene] paints the sky and the hills into bitmaps on its own thread,
+ * and only when they would come out different, so a frame here is two bitmaps, the clouds and all
+ * the stars in a single draw. Frames come at a steady 15 fps (30 while a shooting star crosses
  * and through the meteor shower).
  */
 class SkyView(context: Context) : View(context) {
     private val density = resources.displayMetrics.density
     private fun dp(v: Float) = v * density
 
-    // Time: the real clock, unless a preview asks for another time of day or a time-lapse.
-    private var realStart = System.currentTimeMillis()
-    private var sceneStart = realStart
-    private var speed = 1f
+    /** The real clock, unless a preview asks for another time of day or a time-lapse. */
+    private class SceneClock(val real: Long, val scene: Long, val speed: Float) {
+        fun now() = scene + ((System.currentTimeMillis() - real) * speed.toDouble()).toLong()
+    }
+
+    @Volatile private var clock = System.currentTimeMillis().let { SceneClock(it, it, 1f) }
 
     /** Shows the sky at [minuteOfDay] (0–1439) today, running [speed] times faster than real time. */
     fun setTime(minuteOfDay: Int?, speed: Float) {
-        realStart = System.currentTimeMillis()
-        sceneStart = if (minuteOfDay == null) realStart else Calendar.getInstance().apply {
+        val real = System.currentTimeMillis()
+        val scene = if (minuteOfDay == null) real else Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, 0)
             set(Calendar.MINUTE, 0)
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis + minuteOfDay.coerceIn(0, 1439) * 60_000L
-        this.speed = speed.coerceAtLeast(0.1f)
-        lastLook = 0L
-        invalidate()
+        clock = SceneClock(real, scene, speed.coerceAtLeast(0.1f))
+        painter?.repaint()
     }
-
-    private fun sceneNow() = sceneStart + ((System.currentTimeMillis() - realStart) * speed).toLong()
 
     var running = false
         set(value) {
+            if (field == value) return
             field = value
-            if (value) invalidate() else removeCallbacks(frame)
+            if (value) startPainter() else {
+                removeCallbacks(frame)
+                painter?.quit()
+                painter = null
+            }
         }
 
-    // ---------------------------------------------------------------- the landscape, per size and day
+    /** Where the sun and moon are, so the clock can stay out of their way. */
+    fun bodies(): List<Zone> = SkyMoment(clock.now(), width, height, density).bodies(pad = dp(70f))
 
-    private var horizon = 0f
-    private var maskTop = 0
-    private val hills = arrayOfNulls<Bitmap>(4)
-    private val hillMix = floatArrayOf(0.28f, 0.52f, 0.76f, 1f)
+    // ---------------------------------------------------------------- the painter's thread
 
-    private class Star(val r: Float, val angle: Float, val size: Float, val bright: Float, val color: Int, val phase: Float, val rate: Float)
-    private var stars = emptyArray<Star>()
-    private var poleX = 0f
-    private var poleY = 0f
+    private var painter: Painter? = null
+    private var scene: SkyScene? = null
+    private var look: SkyLook? = null
+    private var stars: StarField? = null
+    private var firstLookAt = 0L
 
-    private class Lamp(val x: Float, val y: Float, val onBelow: Float, val offAt: Int, val phase: Float)
-    private var lamps = emptyArray<Lamp>()
+    /** Builds the scene, then keeps the look and the stars up to date, away from the view's thread. */
+    private inner class Painter(private val w: Int, private val h: Int, ready: SkyScene?) {
+        private val thread = HandlerThread("sky").apply { start() }
+        private val handler = Handler(thread.looper)
+        private val main = Handler(Looper.getMainLooper())
+        private var scene = ready
+        private var last: SkyLook? = null
+        private var lastAt = 0L
 
-    private class Cloud(val bitmap: Bitmap, val width: Float, val height: Float, val y: Float, var x: Float, val speed: Float)
-    private var clouds = emptyArray<Cloud>()
-    private val cloudScale = 0.5f
+        private val tick = object : Runnable {
+            override fun run() {
+                val clock = clock
+                val now = clock.now()
+                val scene = scene ?: SkyScene(w, h, density, dayOf(now)).also { scene = it }
+                val at = SystemClock.uptimeMillis()
+                // Colours take many seconds to change by a single step, so that's often enough to look.
+                var look = last
+                if (look == null || clock.speed > 1f || at - lastAt >= 10_000) {
+                    look = scene.look(SkyMoment(now, w, h, density), last)
+                    lastAt = at
+                    // From here on it's upkeep: leave the fast cores to whoever needs them.
+                    if (last == null) Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                    last = look
+                }
+                val stars = scene.stars(now, look.moment)
+                main.post { if (painter === this@Painter) show(scene, look, stars) }
+                handler.postDelayed(this, if (clock.speed > 1f) 250 else 2_000)
+            }
+        }
 
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        if (w == 0 || h == 0) return
-        horizon = h * 0.74f
-        buildSky(w, h)
-        buildLand(w, h, today())
-        lastLook = 0L
+        init {
+            handler.post(tick)
+        }
+
+        fun repaint() {
+            handler.removeCallbacks(tick)
+            handler.post {
+                lastAt = 0L
+                tick.run()
+            }
+        }
+
+        fun quit() {
+            thread.quit()
+        }
     }
+
+    private fun startPainter() {
+        if (!running || width == 0 || height == 0) return
+        painter?.quit()
+        painter = Painter(width, height, scene?.takeIf { it.w == width && it.h == height })
+    }
+
+    private fun show(scene: SkyScene, look: SkyLook, stars: StarField?) {
+        if (this.scene !== scene) {
+            this.scene = scene
+            starPaint.shader = BitmapShader(scene.starDots, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        }
+        if (stars !== this.stars) scene.spareStars = this.stars
+        this.stars = stars
+        val old = this.look
+        this.look = look
+        if (old == null) invalidate() else old.recycle(except = look)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = startPainter()
 
     override fun onDetachedFromWindow() {
-        removeCallbacks(frame)
+        running = false
         super.onDetachedFromWindow()
+        // TV Home stays in memory after the screensaver; its pictures needn't.
+        look?.recycle(except = null)
+        look = null
+        stars = null
+        scene?.recycle()
+        scene = null
     }
 
-    private fun today(): Long {
-        val c = Calendar.getInstance().apply { timeInMillis = sceneNow() }
+    private fun dayOf(millis: Long): Long {
+        val c = Calendar.getInstance().apply { timeInMillis = millis }
         return c.get(Calendar.YEAR) * 1000L + c.get(Calendar.DAY_OF_YEAR)
     }
 
-    /** Stars and clouds: the same every day. */
-    private fun buildSky(w: Int, h: Int) {
-        val rnd = Random(7)
-        // Stars sit on circles round a pole above the top right, so turning them is one angle.
-        poleX = w * 0.82f
-        poleY = -h * 0.28f
-        val inner = -poleY
-        val outer = hypot(poleX, horizon - poleY)
-        stars = Array(1500) {
-            val u = rnd.nextFloat()
-            val b = rnd.nextFloat()
-            val tint = rnd.nextFloat()
-            Star(
-                r = sqrt(inner * inner + rnd.nextFloat() * (outer * outer - inner * inner)),
-                angle = rnd.nextFloat() * 2 * PI.toFloat(),
-                size = dp(0.45f + 1.25f * u.pow(5)),
-                bright = 0.3f + 0.7f * max(b * b, u.pow(5)),
-                color = when {
-                    tint < 0.1f -> 0xFFCFDBFF.toInt()
-                    tint < 0.15f -> 0xFFFFE2B8.toInt()
-                    else -> 0xFFF6F3EA.toInt()
-                },
-                phase = rnd.nextFloat() * 6.28f,
-                rate = 0.6f + rnd.nextFloat() * 2.2f,
-            )
-        }
-
-        clouds.forEach { it.bitmap.recycle() }
-        clouds = Array(6) { i ->
-            val width = dp(240f + rnd.nextFloat() * 260f)
-            val height = width * 0.34f
-            val blur = dp(14f) * cloudScale
-            val bw = (width * cloudScale + 4 * blur).toInt()
-            val bh = (height * cloudScale + 4 * blur).toInt()
-            val bitmap = Bitmap.createBitmap(bw, bh, Bitmap.Config.ALPHA_8)
-            val canvas = Canvas(bitmap)
-            val puff = Paint(Paint.ANTI_ALIAS_FLAG).apply { maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL) }
-            val base = 2 * blur + height * cloudScale * 0.78f
-            val n = 7 + rnd.nextInt(5)
-            for (p in 0 until n) {
-                val cx = 2 * blur + width * cloudScale * (0.12f + 0.76f * p / (n - 1)) + rnd.nextFloat() * dp(10f)
-                // Taller puffs in the middle, so each cloud has a crown.
-                val middle = 1f - abs(p / (n - 1f) - 0.5f) * 2f
-                val rx = width * cloudScale * (0.09f + 0.07f * middle + rnd.nextFloat() * 0.05f)
-                val ry = rx * (0.62f + rnd.nextFloat() * 0.3f)
-                puff.alpha = 150 + rnd.nextInt(100)
-                canvas.drawOval(cx - rx, base - ry * (1.2f + middle * 0.6f), cx + rx, base + ry * 0.35f, puff)
-            }
-            Cloud(
-                bitmap,
-                width = bw / cloudScale,
-                height = bh / cloudScale,
-                y = h * (0.05f + 0.07f * i + rnd.nextFloat() * 0.05f),
-                x = rnd.nextFloat() * (w + width) - width,
-                speed = dp(1.6f + rnd.nextFloat() * 3.2f) * (0.7f + 0.3f * (i / 5f)),
-            )
-        }
-    }
-
-    /** Hills and the valley's lamps: a new landscape each day, chosen when the screensaver starts. */
-    private fun buildLand(w: Int, h: Int, day: Long) {
-        val rnd = Random(day)
-        maskTop = (h * 0.52f).toInt()
-        val bases = floatArrayOf(0.66f, 0.745f, 0.83f, 0.915f)
-        val amps = floatArrayOf(0.10f, 0.065f, 0.05f, 0.035f)
-        val ridges = Array(4) { layer ->
-            val k1 = 2 * PI.toFloat() / (w * (0.55f + rnd.nextFloat() * 0.6f))
-            val k2 = 2 * PI.toFloat() / (w * (0.2f + rnd.nextFloat() * 0.18f))
-            val k3 = 2 * PI.toFloat() / (w * (0.06f + rnd.nextFloat() * 0.05f))
-            val p1 = rnd.nextFloat() * 6.28f
-            val p2 = rnd.nextFloat() * 6.28f
-            val p3 = rnd.nextFloat() * 6.28f
-            FloatArray(w / 4 + 2) { i ->
-                val x = i * 4f
-                // The far range is peaked (folded sines); the nearer hills roll.
-                val f = if (layer == 0) {
-                    0.6f * (1 - abs(sin(x * k1 + p1))).pow(1.4f) + 0.3f * (1 - abs(sin(x * k2 + p2))) + 0.1f * sin(x * k3 + p3)
-                } else {
-                    0.5f + 0.32f * sin(x * k1 + p1) + 0.13f * sin(x * k2 + p2) + 0.05f * sin(x * k3 + p3)
-                }
-                h * bases[layer] - h * amps[layer] * (f * 2 - 0.6f)
-            }
-        }
-        fun ridge(layer: Int, x: Float): Float {
-            val i = (x / 4f).toInt().coerceIn(0, ridges[layer].size - 2)
-            val t = (x / 4f - i).coerceIn(0f, 1f)
-            return ridges[layer][i] * (1 - t) + ridges[layer][i + 1] * t
-        }
-
-        val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-        for (layer in 0 until 4) {
-            val bitmap = hills[layer]?.takeIf { it.width == w && it.height == h - maskTop }
-                ?: Bitmap.createBitmap(w, h - maskTop, Bitmap.Config.ALPHA_8).also { hills[layer]?.recycle() }
-            bitmap.eraseColor(Color.TRANSPARENT)
-            val path = Path().apply {
-                moveTo(0f, (h - maskTop).toFloat())
-                ridges[layer].forEachIndexed { i, y -> lineTo(i * 4f, y - maskTop) }
-                lineTo(w.toFloat(), (h - maskTop).toFloat())
-                close()
-            }
-            Canvas(bitmap).drawPath(path, fill)
-            hills[layer] = bitmap
-        }
-
-        // Lamps live on the third range, where the nearest hills don't hide them.
-        val found = ArrayList<Lamp>()
-        var tries = 0
-        while (found.size < 22 && tries++ < 800) {
-            val x = dp(20f) + rnd.nextFloat() * (w - dp(40f))
-            val y = ridge(2, x) + dp(5f) + rnd.nextFloat() * dp(26f)
-            if (y > ridge(3, x) - dp(4f)) continue
-            if (found.any { abs(it.x - x) < dp(14f) && abs(it.y - y) < dp(10f) }) continue
-            found += Lamp(
-                x, y,
-                onBelow = -0.02f + rnd.nextFloat() * 0.1f,
-                // Most homes turn in between 21:30 and 01:30; a few stay lit all night.
-                offAt = if (rnd.nextFloat() < 0.8f) 1290 + rnd.nextInt(240) else -1,
-                phase = rnd.nextFloat() * 6.28f,
-            )
-        }
-        lamps = found.toTypedArray()
-    }
-
-    // ---------------------------------------------------------------- the look, every couple of seconds
-
-    private var lastLook = 0L
-    private var sunElev = 0f
-    private var sunX = 0f
-    private var sunY = 0f
-    private var moonElev = 0f
-    private var moonX = 0f
-    private var moonY = 0f
-    private var moonPhase = 0f
-    private var starVis = 0f
-    private var lampVis = 0f
-    private var minuteOfDay = 0f
-    private val hillColors = IntArray(4)
-    private var cloudColor = Color.WHITE
-    private var cloudAlpha = 0.5f
-
-    private val skyPaint = Paint().apply { isDither = true }
-    private val glowPaint = Paint().apply { isDither = true }
-    private val sunPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { isDither = true }
-    private val moonPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val moonHalo = Paint(Paint.ANTI_ALIAS_FLAG).apply { isDither = true }
-    private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val hillPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val cloudPaint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val lampPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val lampGlow = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val trailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        strokeWidth = dp(1.6f)
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val moonPath = Path()
-    private val rect = RectF()
-
-    private fun updateLook(w: Int, h: Int) {
-        val now = sceneNow()
-        val c = Calendar.getInstance().apply { timeInMillis = now }
-        val m = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE) + c.get(Calendar.SECOND) / 60f
-        minuteOfDay = m
-        val (e, frac) = elevation(m)
-        sunElev = e
-        val morning = m < 12.5f * 60
-        val top = horizon * 0.12f
-
-        sunX = w * (0.08f + 0.84f * frac)
-        sunY = horizon - e * (horizon - top)
-
-        // The moon is the sun's path, late by its phase: full moon is high at midnight.
-        moonPhase = moonPhase(now)
-        val (me, mf) = elevation((m - moonPhase * 1440 + 1440) % 1440)
-        moonElev = me
-        moonX = w * (0.08f + 0.84f * mf)
-        moonY = horizon - me * (horizon - top) * 0.9f
-
-        val ramp = if (morning) DAWN else DUSK
-        val zenith = ramp.zenith(e)
-        val middle = ramp.middle(e)
-        val low = ramp.horizon(e)
-        skyPaint.shader = LinearGradient(0f, 0f, 0f, horizon, intArrayOf(zenith, middle, low), floatArrayOf(0f, 0.55f, 1f), Shader.TileMode.CLAMP)
-
-        // The horizon glows where the sun is, around sunrise and sunset.
-        val glow = (1f - abs(e) / 0.32f).coerceIn(0f, 1f)
-        val glowX = sunX.coerceIn(w * 0.04f, w * 0.96f)
-        glowPaint.shader = if (glow > 0.01f) RadialGradient(
-            glowX, horizon, w * 0.62f,
-            intArrayOf(withAlpha(ramp.glow(e), 0.62f * glow), withAlpha(ramp.glow(e), 0.22f * glow), Color.TRANSPARENT),
-            floatArrayOf(0f, 0.45f, 1f), Shader.TileMode.CLAMP,
-        ) else null
-
-        starVis = ((-e - 0.03f) / 0.22f).coerceIn(0f, 1f)
-        lampVis = ((0.12f - e) / 0.16f).coerceIn(0f, 1f)
-
-        val near = NEAR.at(e)
-        for (i in 0 until 4) hillColors[i] = mix(low, near, hillMix[i])
-        cloudColor = CLOUD.at(e)
-        cloudAlpha = 0.36f + 0.14f * glow
-
-        val sunColor = SUN.at(e)
-        sunPaint.color = sunColor
-        haloPaint.shader = RadialGradient(
-            sunX, sunY, dp(150f),
-            intArrayOf(withAlpha(sunColor, 0.45f), withAlpha(sunColor, 0.12f), Color.TRANSPARENT),
-            floatArrayOf(0f, 0.35f, 1f), Shader.TileMode.CLAMP,
-        )
-        moonHalo.shader = RadialGradient(
-            moonX, moonY, dp(120f),
-            withAlpha(0xFFDDE4FF.toInt(), 0.18f * max(starVis, 0.35f) * moonLit()), Color.TRANSPARENT, Shader.TileMode.CLAMP,
-        )
-        paintBack(w)
-        paintFront(w, h)
-    }
-
-    // What changes only with the time of day is painted into two bitmaps every couple of seconds,
-    // so a frame is two big bitmap draws plus the small moving things. The sky is painted at half
-    // size (gradients scale up without a seam); the hills at full size, for crisp ridges.
-    private var back: Bitmap? = null
-    private var front: Bitmap? = null
-    private val copy = Paint(Paint.FILTER_BITMAP_FLAG)
-
-    private fun paintBack(w: Int) {
-        val bh = (horizon + dp(12f)).toInt()
-        val bitmap = back?.takeIf { it.width == w / 2 && it.height == bh / 2 }
-            ?: Bitmap.createBitmap(w / 2, bh / 2, Bitmap.Config.ARGB_8888).also { back?.recycle(); back = it }
-        val canvas = Canvas(bitmap)
-        canvas.scale(0.5f, 0.5f)
-        canvas.drawRect(0f, 0f, w.toFloat(), bh.toFloat(), skyPaint)
-        if (glowPaint.shader != null) canvas.drawRect(0f, 0f, w.toFloat(), bh.toFloat(), glowPaint)
-    }
-
-    private fun paintFront(w: Int, h: Int) {
-        val bitmap = front?.takeIf { it.width == w && it.height == h - maskTop }
-            ?: Bitmap.createBitmap(w, h - maskTop, Bitmap.Config.ARGB_8888).also { front?.recycle(); front = it }
-        bitmap.eraseColor(Color.TRANSPARENT)
-        val canvas = Canvas(bitmap)
-        for (layer in 0 until 4) {
-            if (layer == 3) {
-                canvas.save()
-                canvas.translate(0f, -maskTop.toFloat())
-                drawLamps(canvas)
-                canvas.restore()
-            }
-            hillPaint.color = hillColors[layer]
-            canvas.drawBitmap(hills[layer]!!, 0f, 0f, hillPaint)
-        }
-    }
-
-    /**
-     * How high the sun is for a minute of the day, -1 (midnight) to 1 (noon), and how far across
-     * the sky it is (0 at sunrise, 1 at sunset; beyond that at night).
-     */
-    private fun elevation(m: Float): Pair<Float, Float> {
-        val rise = 390f
-        val set = 1110f
-        return if (m in rise..set) {
-            val f = (m - rise) / (set - rise)
-            sin(PI.toFloat() * f) to f
-        } else {
-            val n = ((m - set + 1440) % 1440) / (1440 - (set - rise))
-            // Past sunset it carries on off the right; before sunrise it comes in from the left.
-            -sin(PI.toFloat() * n) to (if (n < 0.5f) 1f + n else n - 1f)
-        }
-    }
-
     // ---------------------------------------------------------------- drawing
+
+    private val copy = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val cloudPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val sunPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val starPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val rect = RectF()
 
     private var lastFrame = 0L
     private var shootStart = 0L
     private var shootNext = 0L
     private val shoot = FloatArray(5) // x, y, dx, dy, length
     private val frame = Runnable { invalidate() }
+    private var starVis = 0f
 
     override fun onDraw(canvas: Canvas) {
+        val look = look
+        val scene = scene
+        if (look == null || scene == null) {
+            // The painter is still on its first look; it asks for a frame when it's done.
+            canvas.drawColor(Color.BLACK)
+            return
+        }
         val w = width
         val h = height
-        if (w == 0 || h == 0 || hills[0] == null) return
-        val real = SystemClock.uptimeMillis()
-        if (real - lastLook > (if (speed > 1f) 250 else 2_000)) {
-            lastLook = real
-            updateLook(w, h)
-        }
-        val dt = if (lastFrame == 0L) 0f else ((real - lastFrame).coerceAtMost(200)) / 1000f
+        val m = look.moment
+        starVis = m.starVis
+        // The time of the frame itself, not of this call: steps come out even.
+        val real = drawingTime
+        if (firstLookAt == 0L) firstLookAt = real
+        val dt = if (lastFrame == 0L) 0f else ((real - lastFrame).coerceIn(0, 200)) / 1000f
         lastFrame = real
-        val t = real / 1000f
 
-        back?.let {
-            rect.set(0f, 0f, w.toFloat(), it.height * 2f)
-            canvas.drawBitmap(it, null, rect, copy)
-        }
+        rect.set(0f, 0f, w.toFloat(), look.back.height * 2f)
+        canvas.drawBitmap(look.back, null, rect, copy)
 
-        drawStars(canvas, w, t)
+        stars?.let { drawStars(canvas, it, real) }
         drawShootingStar(canvas, w, h, real)
-        drawShower(canvas, w, real, dt)
+        drawShower(canvas, w, h, m, real, dt)
 
-        if (moonElev > -0.08f && moonLit() > 0.03f) drawMoon(canvas)
-        if (sunElev > -0.1f) {
-            canvas.drawCircle(sunX, sunY, dp(150f), haloPaint)
-            canvas.drawCircle(sunX, sunY, dp(30f), sunPaint)
+        look.moon?.let { canvas.drawBitmap(it, m.moonX - it.width / 2, m.moonY - it.height / 2, null) }
+        if (m.sunUp) {
+            sunPaint.color = m.sunColor
+            canvas.drawCircle(m.sunX, m.sunY, dp(30f), sunPaint)
         }
 
-        for (cloud in clouds) {
+        // Clouds are alpha masks: the paint's colour fills them.
+        cloudPaint.color = m.cloudColor
+        for (cloud in scene.clouds) {
             cloud.x += cloud.speed * dt
             if (cloud.x > w) cloud.x = -cloud.width
             rect.set(cloud.x, cloud.y, cloud.x + cloud.width, cloud.y + cloud.height)
-            // Clouds are alpha masks, like the hills: the paint's colour fills them.
-            cloudPaint.color = withAlpha(cloudColor, cloudAlpha)
             canvas.drawBitmap(cloud.bitmap, null, rect, cloudPaint)
         }
 
-        front?.let { canvas.drawBitmap(it, 0f, maskTop.toFloat(), null) }
+        canvas.drawBitmap(look.front, 0f, scene.frontTop.toFloat(), null)
+
+        // The first look comes up out of the dark.
+        val dark = 1f - (real - firstLookAt) / FADE_IN_MS
+        if (dark > 0f) canvas.drawColor(SkyMoment.withAlpha(Color.BLACK, dark))
 
         // 15 fps is plenty for drifting clouds and twinkling; shooting stars get 30.
-        val fast = shootStart != 0L || showerLevel > 0f || meteors.any { it.active }
-        if (running) postOnAnimationDelayed(frame, if (fast) 30 else 63)
+        val fast = dark > 0f || shootStart != 0L || showerLevel > 0f || meteors.any { it.active }
+        if (running) nextFrame(real, if (fast) 33 else 66)
+    }
+
+    /**
+     * Asks for the frame [gap] ms after the one at [last]. The screen refreshes every 16.7 ms and
+     * a frame lands on the refresh after it's asked for, so ask half a refresh early: asking on
+     * the dot would miss by a hair as often as not, and the motion would stutter.
+     */
+    private fun nextFrame(last: Long, gap: Int) {
+        removeCallbacks(frame)
+        postDelayed(frame, (last + gap - 9 - SystemClock.uptimeMillis()).coerceAtLeast(0))
+    }
+
+    // ---------------------------------------------------------------- stars
+
+    private val starColors = IntArray(SkyScene.MAX_STARS * 4)
+
+    private fun drawStars(canvas: Canvas, field: StarField, real: Long) {
+        // Doubles, counted from the first frame: a TV stays up for months, and by then the time
+        // since boot no longer fits a float finely enough for a smooth twinkle.
+        val t = (real - firstLookAt) / 1000.0
+        for (i in 0 until field.count) {
+            val turn = ((t * field.rate[i] + field.phase[i]) * SINE_STEPS_PER_RADIAN).toLong().toInt() and (SINE.size - 1)
+            val color = field.rgb[i] or ((field.alpha[i] * (0.78f + 0.22f * SINE[turn])).toInt() shl 24)
+            val at = i * 4
+            starColors[at] = color
+            starColors[at + 1] = color
+            starColors[at + 2] = color
+            starColors[at + 3] = color
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            canvas.drawVertices(
+                Canvas.VertexMode.TRIANGLES, field.count * 8, field.corners, 0, field.dots, 0,
+                starColors, 0, STAR_CORNERS, 0, field.count * 6, starPaint,
+            )
+        } else {
+            // Hardware canvases couldn't draw vertices before Android 10.
+            for (i in 0 until field.count) {
+                sunPaint.color = starColors[i * 4]
+                val x = (field.corners[i * 8] + field.corners[i * 8 + 2]) / 2
+                val y = (field.corners[i * 8 + 1] + field.corners[i * 8 + 5]) / 2
+                canvas.drawCircle(x, y, dp(0.6f), sunPaint)
+            }
+        }
     }
 
     // ---------------------------------------------------------------- the 11 pm meteor shower
@@ -497,8 +385,41 @@ class SkyView(context: Context) : View(context) {
 
     private val meteors = Array(14) { Meteor() }
     private var showerLevel = 0f
-    private val meteorGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
-    private val meteorCore = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+    private val streakPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val streakArea = RectF()
+
+    /** Brightness across a streak: one plain, one a bright core in a glow three and a half times as wide. */
+    private val plainStreak = streak { 1f }
+    private val glowStreak = streak { across -> if (across < 1 / 3.5f) 1f else 95 / 255f }
+
+    /**
+     * A streak of light, brightening from its tail to its head, drawn once. Each meteor stretches
+     * and tints it, where a gradient would have to be built anew for each one on every frame.
+     */
+    private fun streak(brightness: (Float) -> Float): Bitmap {
+        val picture = Bitmap.createBitmap(64, 32, Bitmap.Config.ALPHA_8)
+        val canvas = Canvas(picture)
+        val along = intArrayOf(Color.TRANSPARENT, Color.WHITE, Color.TRANSPARENT)
+        val paint = Paint().apply { shader = LinearGradient(1f, 0f, 63f, 0f, along, floatArrayOf(0f, 0.95f, 1f), Shader.TileMode.CLAMP) }
+        // A clear edge all round, so it stays smooth when it's turned.
+        for (y in 2 until 30) {
+            paint.alpha = (brightness(abs(y + 0.5f - 16) / 14) * 255).toInt()
+            canvas.drawRect(1f, y.toFloat(), 63f, y + 1f, paint)
+        }
+        return picture
+    }
+
+    private fun drawStreak(canvas: Canvas, picture: Bitmap, x0: Float, y0: Float, x1: Float, y1: Float, width: Float, color: Int) {
+        val half = width / 2 * 16 / 14
+        streakPaint.color = color
+        streakArea.set(0f, -half, hypot(x1 - x0, y1 - y0), half)
+        canvas.save()
+        canvas.translate(x0, y0)
+        canvas.rotate(Math.toDegrees(atan2(y1 - y0, x1 - x0).toDouble()).toFloat())
+        canvas.drawBitmap(picture, null, streakArea, streakPaint)
+        canvas.restore()
+    }
+
     private val meteorHead = Paint(Paint.ANTI_ALIAS_FLAG)
 
     /** How busy the shower is at this minute of the day: 0 outside 23:00–00:00, 1 at its height. */
@@ -510,22 +431,23 @@ class SkyView(context: Context) : View(context) {
         return smooth(rise) * smooth(fall)
     }
 
-    private fun drawShower(canvas: Canvas, w: Int, real: Long, dt: Float) {
-        showerLevel = shower(minuteOfDay) * starVis
+    private fun drawShower(canvas: Canvas, w: Int, h: Int, moment: SkyMoment, real: Long, dt: Float) {
+        showerLevel = shower(moment.minuteOfDay) * starVis
         if (showerLevel > 0f) {
             // About two and a half a second at the height of it, and a burst now and then.
             if (Random.nextFloat() < 2.5f * showerLevel * dt) {
-                launchMeteor(w, real)
+                launchMeteor(w, h, real)
                 if (Random.nextFloat() < 0.15f) repeat(2 + Random.nextInt(3)) {
-                    launchMeteor(w, real + 90 + Random.nextLong(320))
+                    launchMeteor(w, h, real + 90 + Random.nextLong(320))
                 }
             }
         }
         for (m in meteors) if (m.active) drawMeteor(canvas, m, real)
     }
 
-    private fun launchMeteor(w: Int, at: Long) {
+    private fun launchMeteor(w: Int, h: Int, at: Long) {
         val m = meteors.firstOrNull { !it.active } ?: return
+        val horizon = h * 0.74f
         // The radiant sits high up, left of centre; meteors fan out from it, mostly downward.
         val rx = w * 0.36f
         val ry = horizon * 0.1f
@@ -579,45 +501,15 @@ class SkyView(context: Context) : View(context) {
             val tx = hx - m.dx * tail
             val ty = hy - m.dy * tail
             val bright = (min(1f, p * 6f) * min(1f, (1f - p) * 3f) * vis).coerceIn(0f, 1f)
-            val shader = LinearGradient(tx, ty, hx, hy, Color.TRANSPARENT, withAlpha(m.color, bright), Shader.TileMode.CLAMP)
-            meteorGlow.shader = shader
-            meteorGlow.strokeWidth = m.width * 3.5f
-            meteorGlow.alpha = 95
-            canvas.drawLine(tx, ty, hx, hy, meteorGlow)
-            meteorCore.shader = shader
-            meteorCore.strokeWidth = m.width
-            canvas.drawLine(tx, ty, hx, hy, meteorCore)
-            meteorHead.color = withAlpha(Color.WHITE, bright)
+            drawStreak(canvas, glowStreak, tx, ty, hx, hy, m.width * 3.5f, SkyMoment.withAlpha(m.color, bright))
+            meteorHead.color = SkyMoment.withAlpha(Color.WHITE, bright)
             canvas.drawCircle(hx, hy, m.width * (if (m.fireball) 1.4f else 0.9f), meteorHead)
         } else {
             // What's left of a fireball: a faint green train along its path.
             val f = 1f - (p - 1f) / linger
             val sx = m.x + m.dx * m.length * 0.2f
             val sy = m.y + m.dy * m.length * 0.2f
-            meteorGlow.shader = LinearGradient(sx, sy, hx, hy, Color.TRANSPARENT, withAlpha(0xFF9CF0C0.toInt(), 0.35f * f * vis), Shader.TileMode.CLAMP)
-            meteorGlow.strokeWidth = m.width * 2.5f
-            meteorGlow.alpha = 255
-            canvas.drawLine(sx, sy, hx, hy, meteorGlow)
-        }
-    }
-
-    private fun drawStars(canvas: Canvas, w: Int, t: Float) {
-        if (starVis <= 0.01f) return
-        // One turn a sidereal day, against the clock as you face the pole.
-        val turn = -((sceneNow() % 86_164_091L) / 86_164_091.0 * 2 * PI).toFloat()
-        val bottom = horizon + dp(20f)
-        for (s in stars) {
-            val a = s.angle + turn
-            val x = poleX + s.r * cos(a)
-            if (x < -4 || x > w + 4) continue
-            val y = poleY + s.r * sin(a)
-            if (y < -4 || y > bottom) continue
-            // Stars low in the sky are dimmer, as they are through more air.
-            val air = ((bottom - y) / (horizon * 0.35f)).coerceIn(0.2f, 1f)
-            val twinkle = 0.78f + 0.22f * sin(t * s.rate + s.phase)
-            starPaint.color = s.color
-            starPaint.alpha = (255 * starVis * s.bright * twinkle * air).toInt().coerceIn(0, 255)
-            canvas.drawCircle(x, y, s.size, starPaint)
+            drawStreak(canvas, plainStreak, sx, sy, hx, hy, m.width * 2.5f, SkyMoment.withAlpha(0xFF9CF0C0.toInt(), 0.35f * f * vis))
         }
     }
 
@@ -647,135 +539,20 @@ class SkyView(context: Context) : View(context) {
         val tx = hx - shoot[2] * len
         val ty = hy - shoot[3] * len
         val fade = sin(PI.toFloat() * p) * starVis
-        trailPaint.shader = LinearGradient(tx, ty, hx, hy, Color.TRANSPARENT, withAlpha(0xFFFFFFFF.toInt(), fade), Shader.TileMode.CLAMP)
-        canvas.drawLine(tx, ty, hx, hy, trailPaint)
+        drawStreak(canvas, plainStreak, tx, ty, hx, hy, dp(1.6f), SkyMoment.withAlpha(Color.WHITE, fade))
     }
 
-    private fun moonLit() = (1 - cos(2 * PI * moonPhase).toFloat()) / 2
+    private companion object {
+        const val SHOWER_START = 23 * 60f
+        const val FADE_IN_MS = 600f
 
-    private fun drawMoon(canvas: Canvas) {
-        val r = dp(24f)
-        val cx = moonX
-        val cy = moonY
-        val night = max(starVis, 0.35f)
-        // A soft halo, then the dark disc faintly (earthshine), then the lit part.
-        canvas.drawCircle(cx, cy, dp(120f), moonHalo)
-        moonPaint.color = withAlpha(0xFF2A3154.toInt(), 0.55f * starVis)
-        canvas.drawCircle(cx, cy, r, moonPaint)
+        /** One turn of a sine wave, for twinkling a thousand stars a frame. */
+        val SINE = FloatArray(1024) { sin(2 * PI * it / 1024).toFloat() }
+        const val SINE_STEPS_PER_RADIAN = 1024 / (2 * PI)
 
-        val phi = 2 * PI * moonPhase
-        val waxing = moonPhase < 0.5f
-        val crescent = moonLit() < 0.5f
-        val rx = r * abs(cos(phi)).toFloat()
-        moonPath.reset()
-        rect.set(cx - r, cy - r, cx + r, cy + r)
-        moonPath.arcTo(rect, -90f, if (waxing) 180f else -180f)
-        rect.set(cx - rx, cy - r, cx + rx, cy + r)
-        // Back up the terminator: a crescent's bows toward the lit side, a gibbous moon's away.
-        moonPath.arcTo(rect, 90f, if (waxing == crescent) -180f else 180f)
-        moonPath.close()
-        moonPaint.color = withAlpha(0xFFF2ECDC.toInt(), 0.4f + 0.6f * night)
-        canvas.drawPath(moonPath, moonPaint)
-
-        // A few grey seas, on the lit part only.
-        canvas.save()
-        canvas.clipPath(moonPath)
-        moonPaint.color = withAlpha(0xFF8C8FA0.toInt(), 0.22f)
-        canvas.drawCircle(cx - r * 0.3f, cy - r * 0.25f, r * 0.32f, moonPaint)
-        canvas.drawCircle(cx + r * 0.25f, cy + r * 0.05f, r * 0.24f, moonPaint)
-        canvas.drawCircle(cx - r * 0.05f, cy + r * 0.45f, r * 0.18f, moonPaint)
-        canvas.restore()
-    }
-
-    private fun drawLamps(canvas: Canvas) {
-        if (lampVis <= 0.01f) return
-        val m = minuteOfDay.toInt()
-        for (lamp in lamps) {
-            if (sunElev > lamp.onBelow) continue
-            // Off from bedtime until 5:30.
-            if (lamp.offAt >= 0) {
-                val asleep = if (lamp.offAt < 1440) m >= lamp.offAt || m < 330 else m in (lamp.offAt - 1440) until 330
-                if (asleep) continue
-            }
-            // Lamps differ a little in brightness, and glow softly.
-            val a = lampVis * (0.75f + 0.25f * sin(lamp.phase))
-            lampGlow.shader = RadialGradient(lamp.x, lamp.y, dp(6f), withAlpha(LAMP, 0.22f * a), Color.TRANSPARENT, Shader.TileMode.CLAMP)
-            canvas.drawCircle(lamp.x, lamp.y, dp(6f), lampGlow)
-            lampPaint.color = withAlpha(LAMP, a)
-            canvas.drawCircle(lamp.x, lamp.y, dp(1.1f), lampPaint)
+        /** Each star's square as two triangles. */
+        val STAR_CORNERS = ShortArray(SkyScene.MAX_STARS * 6) { i ->
+            (i / 6 * 4 + intArrayOf(0, 1, 2, 0, 2, 3)[i % 6]).toShort()
         }
-    }
-
-    /** Where the sun and moon are, so the clock can stay out of their way. */
-    fun bodies(): List<RectF> {
-        val out = ArrayList<RectF>(2)
-        val pad = dp(70f)
-        if (sunElev > -0.1f) out += RectF(sunX - pad, sunY - pad, sunX + pad, sunY + pad)
-        if (moonElev > -0.08f) out += RectF(moonX - pad, moonY - pad, moonX + pad, moonY + pad)
-        return out
-    }
-
-    // ---------------------------------------------------------------- colours
-
-    /** Colours keyed by the sun's height, blended between the keys. */
-    private class Ramp(private val keys: FloatArray, private val colors: IntArray) {
-        fun at(e: Float): Int {
-            if (e <= keys.first()) return colors.first()
-            for (i in 1 until keys.size) {
-                if (e <= keys[i]) return mix(colors[i - 1], colors[i], (e - keys[i - 1]) / (keys[i] - keys[i - 1]))
-            }
-            return colors.last()
-        }
-    }
-
-    private class Palette(val zenith: Ramp, val middle: Ramp, val horizon: Ramp, val glow: Ramp) {
-        fun zenith(e: Float) = zenith.at(e)
-        fun middle(e: Float) = middle.at(e)
-        fun horizon(e: Float) = horizon.at(e)
-        fun glow(e: Float) = glow.at(e)
-    }
-
-    companion object {
-        private const val LAMP = 0xFFFFC870.toInt()
-        private const val SHOWER_START = 23 * 60f
-        private val E = floatArrayOf(-1f, -0.35f, -0.15f, -0.04f, 0.04f, 0.15f, 0.35f, 1f)
-
-        private fun ramp(vararg c: Long) = Ramp(E, IntArray(c.size) { c[it].toInt() })
-
-        // Evening: violet, then coral and amber low down.
-        private val DUSK = Palette(
-            zenith = ramp(0xFF04060F, 0xFF080C1E, 0xFF121838, 0xFF1D2350, 0xFF2D3A6E, 0xFF3A5A96, 0xFF3C6FAD, 0xFF3A6EB2),
-            middle = ramp(0xFF070B19, 0xFF0D1431, 0xFF26295A, 0xFF4B3B72, 0xFF8A5A80, 0xFFC08A86, 0xFF86AED6, 0xFF7FB0DE),
-            horizon = ramp(0xFF0C1328, 0xFF1A2146, 0xFF4A3566, 0xFFB5596A, 0xFFEE8A5C, 0xFFF3BC80, 0xFFC9DEEC, 0xFFBAD8EE),
-            glow = ramp(0xFF1A2146, 0xFF2A2350, 0xFF7A3A6A, 0xFFE0645A, 0xFFFF9A5A, 0xFFFFC27A, 0xFFFFE6B8, 0xFFFFF0D0),
-        )
-
-        // Morning: the same night, waking to rose and peach.
-        private val DAWN = Palette(
-            zenith = ramp(0xFF04060F, 0xFF080C1E, 0xFF141A3E, 0xFF22295A, 0xFF34437A, 0xFF4064A0, 0xFF3C70AE, 0xFF3A6EB2),
-            middle = ramp(0xFF070B19, 0xFF0D1431, 0xFF2E3266, 0xFF5A4A80, 0xFFA07094, 0xFFD2A0A0, 0xFF8DB4DA, 0xFF7FB0DE),
-            horizon = ramp(0xFF0C1328, 0xFF1A2146, 0xFF54406E, 0xFFC76F8A, 0xFFF4A483, 0xFFF7CB9A, 0xFFCDE0EC, 0xFFBAD8EE),
-            glow = ramp(0xFF1A2146, 0xFF2C2655, 0xFF8A4A7A, 0xFFF0807E, 0xFFFFB08A, 0xFFFFD2A0, 0xFFFFEAC4, 0xFFFFF0D0),
-        )
-
-        // The nearest hills, darker than the sky; farther ranges blend toward the horizon.
-        private val NEAR = ramp(0xFF020309, 0xFF04060F, 0xFF0A0B1C, 0xFF14122A, 0xFF1C1C34, 0xFF22283E, 0xFF253848, 0xFF243D4C)
-        private val CLOUD = ramp(0xFF222A4C, 0xFF262E52, 0xFF4A3E6E, 0xFFC0727E, 0xFFF1A48C, 0xFFF8D2B8, 0xFFF7F8FB, 0xFFFFFFFF)
-        private val SUN = ramp(0xFFFF7A40, 0xFFFF7A40, 0xFFFF7A40, 0xFFFF8248, 0xFFFF9C58, 0xFFFFC27A, 0xFFFFEDC2, 0xFFFFF8E4)
-
-        /** Moon phase 0–1: 0 new, 0.5 full. From the new moon of 6 Jan 2000, 18:14 UTC. */
-        fun moonPhase(millis: Long): Float {
-            val days = (millis - 947_182_440_000L) / 86_400_000.0
-            val p = (days / 29.530588853) % 1.0
-            return (if (p < 0) p + 1 else p).toFloat()
-        }
-
-        fun mix(a: Int, b: Int, t: Float): Int {
-            val u = t.coerceIn(0f, 1f)
-            fun ch(shift: Int) = ((a shr shift and 0xFF) * (1 - u) + (b shr shift and 0xFF) * u).toInt()
-            return Color.argb(ch(24), ch(16), ch(8), ch(0))
-        }
-
-        fun withAlpha(color: Int, alpha: Float) = (color and 0x00FFFFFF) or ((alpha.coerceIn(0f, 1f) * 255).toInt() shl 24)
     }
 }

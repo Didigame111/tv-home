@@ -1,4 +1,4 @@
-# Shared by debloat.sh and restore.sh. TCL G10 Google TV, Android 12.
+# Shared by debloat.sh and restore.sh. TCL G10 Google TV, Android 14.
 
 # Removed for user 0 only ("pm uninstall -k --user 0"): the APK stays on the system
 # partition, so "cmd package install-existing" brings each one back unchanged.

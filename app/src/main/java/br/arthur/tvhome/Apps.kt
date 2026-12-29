@@ -5,14 +5,28 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Shader
 import android.media.tv.TvContract
 import android.media.tv.TvInputInfo
 import android.media.tv.TvInputManager
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.core.content.edit
 import androidx.core.graphics.drawable.toBitmap
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 data class TvApp(
     val packageName: String,
@@ -21,8 +35,10 @@ data class TvApp(
     val art: ImageBitmap,
     /** True when [art] is the app's 16:9 TV banner, false when it is only a square icon. */
     val isBanner: Boolean,
-    /** The square icon, for the badge on programme cards. */
+    /** The square icon, for the spotlight. */
     val icon: ImageBitmap,
+    /** The icon on its dark plate, for the corner of programme cards. */
+    val badge: ImageBitmap,
 )
 
 data class TvInput(
@@ -115,34 +131,62 @@ class AppRepository(private val context: Context) {
     private val pm: PackageManager = context.packageManager
 
     /** Decoded art by package, activity and install time, so a refresh only decodes what changed. */
-    private val artCache = HashMap<String, Art>()
+    private val artCache = ConcurrentHashMap<String, Art>()
 
-    private class Art(val art: ImageBitmap, val isBanner: Boolean, val icon: ImageBitmap)
+    private class Art(val art: ImageBitmap, val isBanner: Boolean, val icon: ImageBitmap, val badge: ImageBitmap)
 
-    fun loadApps(): List<TvApp> {
+    /** Every app the launcher lists. Quick: nothing is decoded yet. */
+    fun findApps(): List<ResolveInfo> {
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
-        val seen = HashSet<String>()
-        val apps = pm.queryIntentActivities(query, 0).mapNotNull { info ->
-            val activity = info.activityInfo
-            val pkg = activity.packageName
-            if (pkg in EXCLUDED || !seen.add(pkg)) return@mapNotNull null
-            // An app updating or uninstalling mid-scan can make its lookups throw; skip just that one.
-            runCatching {
-                val updated = runCatching { pm.getPackageInfo(pkg, 0).lastUpdateTime }.getOrDefault(0L)
-                val art = artCache.getOrPut("$pkg/${activity.name}@$updated") { loadArt(activity) }
-                TvApp(pkg, ComponentName(pkg, activity.name), info.loadLabel(pm).toString().trim(), art.art, art.isBanner, art.icon)
-            }.getOrNull()
-        }
-        val live = apps.mapTo(HashSet()) { "${it.packageName}/${it.component.className}" }
+        val found = pm.queryIntentActivities(query, 0)
+            .filter { it.activityInfo.packageName !in EXCLUDED }
+            .distinctBy { it.activityInfo.packageName }
+        val live = found.mapTo(HashSet()) { "${it.activityInfo.packageName}/${it.activityInfo.name}" }
         artCache.keys.retainAll { key -> key.substringBeforeLast('@') in live }
-        return apps
+        return found
     }
+
+    /** [found] with names and art. The screen waits for these, so the TV's four cores share the decoding. */
+    suspend fun loadApps(found: List<ResolveInfo>): List<TvApp> = coroutineScope {
+        val workers = Dispatchers.IO.limitedParallelism(4)
+        found.map { info -> async(workers) { loadApp(info) } }.awaitAll().filterNotNull()
+    }
+
+    /** Null for an app that's updating or uninstalling mid-scan: its lookups can throw. */
+    private fun loadApp(info: ResolveInfo): TvApp? = runCatching {
+        val activity = info.activityInfo
+        val pkg = activity.packageName
+        val updated = runCatching { pm.getPackageInfo(pkg, 0).lastUpdateTime }.getOrDefault(0L)
+        val art = artCache.getOrPut("$pkg/${activity.name}@$updated") { loadArt(activity) }
+        TvApp(pkg, ComponentName(pkg, activity.name), info.loadLabel(pm).toString().trim(), art.art, art.isBanner, art.icon, art.badge)
+    }.getOrNull()
 
     private fun loadArt(activity: ActivityInfo): Art {
         val banner = runCatching { activity.loadBanner(pm) }.getOrNull()
         val icon = activity.loadIcon(pm).toBitmap(ICON_PX, ICON_PX, Bitmap.Config.ARGB_8888).also { it.prepareToDraw() }
         val bitmap = banner?.toBitmap(BANNER_W, BANNER_H, Bitmap.Config.ARGB_8888)?.also { it.prepareToDraw() } ?: icon
-        return Art(bitmap.asImageBitmap(), banner != null, icon.asImageBitmap())
+        return Art(bitmap.asImageBitmap(), banner != null, icon.asImageBitmap(), badge(icon).asImageBitmap())
+    }
+
+    /** One picture instead of two rounded clips, a fill and an icon on every card, every frame. */
+    private fun badge(icon: Bitmap): Bitmap {
+        val density = context.resources.displayMetrics.density
+        val plate = BadgePlate.value * density
+        val inset = (BadgePlate - BadgeIcon).value / 2 * density
+        val out = Bitmap.createBitmap(plate.roundToInt(), plate.roundToInt(), Bitmap.Config.ARGB_8888)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        Canvas(out).apply {
+            paint.color = Glass.toArgb()
+            drawRoundRect(0f, 0f, plate, plate, 9 * density, 9 * density, paint)
+            paint.color = Color.BLACK // opaque again: a shader takes its alpha from here
+            paint.shader = BitmapShader(icon, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP).apply {
+                val scale = (plate - 2 * inset) / icon.width
+                setLocalMatrix(Matrix().apply { setScale(scale, scale); postTranslate(inset, inset) })
+            }
+            drawRoundRect(inset, inset, plate - inset, plate - inset, 6 * density, 6 * density, paint)
+        }
+        out.prepareToDraw()
+        return out
     }
 
     fun loadInputs(): List<TvInput> {

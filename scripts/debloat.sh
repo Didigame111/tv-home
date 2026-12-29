@@ -19,8 +19,10 @@ done
 adb shell cmd package set-home-activity br.arthur.tvhome/.HomeActivity
 adb shell cmd package compile -m speed -f br.arthur.tvhome >/dev/null
 # TCL's firmware drops boot and update broadcasts to apps without its auto-start op; TV Home
-# needs them to tidy up after Live TV.
-adb shell cmd appops set br.arthur.tvhome APP_AUTO_START allow
+# needs them to tidy up after Live TV. The op is APP_AUTO_START on Android 12, AUTO_START on 14.
+for op in AUTO_START APP_AUTO_START; do
+  adb shell cmd appops set br.arthur.tvhome "$op" allow >/dev/null 2>&1 && break
+done
 
 # The Sky screensaver instead of Ambient mode (Clock is the other choice; hold OK on Settings in
 # TV Home to switch). The permission lets TV Home make that switch itself.

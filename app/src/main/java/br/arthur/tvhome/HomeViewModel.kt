@@ -6,6 +6,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,6 +30,7 @@ data class HomeState(
     val hiddenShows: List<ContentItem> = emptyList(),
     val labels: Map<String, String> = emptyMap(),
     val icons: Map<String, ImageBitmap> = emptyMap(),
+    val badges: Map<String, ImageBitmap> = emptyMap(),
     val loaded: Boolean = false,
 ) {
     val hiddenCount get() = hiddenApps.size + hiddenRows.size + hiddenShows.size
@@ -47,6 +50,9 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
     val homePressed: SharedFlow<Unit> = _homePressed
 
     private var apps: List<TvApp> = emptyList()
+
+    /** True for the moment after a cold start when [apps] holds only what the top of home shows. */
+    private var firstLook = false
     private var inputs: List<TvInput> = emptyList()
     private var watching: List<ContentItem> = emptyList()
     private var discover = Discover()
@@ -76,19 +82,30 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         refreshJob = viewModelScope.launch {
             do {
                 refreshAgain = false
-                withContext(Dispatchers.IO) {
-                    apps = repo.loadApps()
-                    inputs = repo.loadInputs()
+                val cold = apps.isEmpty()
+                val found = withContext(Dispatchers.IO) {
+                    val found = repo.findApps()
+                    coroutineScope {
+                        val plugs = async { repo.loadInputs() }
+                        watching = content.continueWatching(found.mapTo(HashSet()) { it.activityInfo.packageName })
+                        if (cold) {
+                            // The apps on screen first: the rest are a page away.
+                            val first = prefs.favorites + watching.map { it.packageName }
+                            apps = repo.loadApps(found.filter { it.activityInfo.packageName in first })
+                        }
+                        inputs = plugs.await()
+                    }
+                    found
                 }
-                publish() // apps first, so the screen is usable before the content queries finish
-                withContext(Dispatchers.IO) {
-                    val installed = apps.mapTo(HashSet()) { it.packageName }
-                    watching = content.continueWatching(installed)
+                if (cold) {
+                    firstLook = true
+                    if (arrange().first.isNotEmpty()) publish()
                 }
-                publish()
+                apps = withContext(Dispatchers.IO) { repo.loadApps(found) }
+                firstLook = false
+                publish() // without waiting for Trending, which may have to come from the network
                 withContext(Dispatchers.IO) {
-                    val order = (_state.value.favorites + _state.value.others).withIndex()
-                        .associate { (i, a) -> a.packageName to i }
+                    val order = arrange().toList().flatten().withIndex().associate { (i, a) -> a.packageName to i }
                     shownPart = trending.dayPart()
                     discover = trending.load(apps.mapTo(HashSet()) { it.packageName }, order)
                 }
@@ -101,7 +118,8 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         _homePressed.tryEmit(Unit)
     }
 
-    private fun publish() {
+    /** Your apps, then the others, each in the order they're shown. */
+    private fun arrange(): Pair<List<TvApp>, List<TvApp>> {
         val hidden = prefs.hidden
         val byPackage = apps.associateBy { it.packageName }
         val favorites = prefs.favorites.mapNotNull { byPackage[it] }.filter { it.packageName !in hidden }
@@ -110,12 +128,16 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
         val others = apps
             .filter { it.packageName !in favoriteSet && it.packageName !in hidden }
             .sortedWith(compareBy<TvApp> { rank[it.packageName] ?: Int.MAX_VALUE }.thenBy { it.label.lowercase() })
+        return favorites to others
+    }
 
+    private fun publish() {
+        val hidden = prefs.hidden
+        val (favorites, others) = arrange()
         val hiddenContent = prefs.hiddenContent
         val continueWatching = watching
             .filter { it.packageName !in hidden && it.hideKey !in hiddenContent }
             .take(MAX_CONTINUE)
-        val appOrder = (favorites + others).withIndex().associate { (i, a) -> a.packageName to i }
         val rows = listOf(
             ContentRow(TRENDING_MOVIES, "", "Trending movies", discover.movies.filter { it.hideKey !in hiddenContent }),
             ContentRow(TRENDING_SHOWS, "", "Trending shows", discover.shows.filter { it.hideKey !in hiddenContent }),
@@ -124,7 +146,8 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
         _state.value = HomeState(
             favorites = favorites,
-            others = others,
+            // Not a few of them: moving one would save that as the order of them all.
+            others = if (firstLook) emptyList() else others,
             hiddenApps = apps.filter { it.packageName in hidden }.sortedBy { it.label.lowercase() },
             inputs = inputs,
             continueWatching = continueWatching,
@@ -134,6 +157,7 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
             hiddenShows = watching.filter { it.packageName !in hidden && it.hideKey in hiddenContent },
             labels = apps.associate { it.packageName to it.label },
             icons = apps.associate { it.packageName to it.icon },
+            badges = apps.associate { it.packageName to it.badge },
             loaded = true,
         )
     }

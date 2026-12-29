@@ -6,7 +6,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Color
 import android.os.Bundle
 import android.provider.Settings
 import android.view.KeyEvent
@@ -65,7 +64,7 @@ class ScreensaverPreview : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.decorView.setBackgroundColor(Color.BLACK)
+        window.showOnlySaver()
         val style = runCatching { Screensavers.Style.valueOf(intent.getStringExtra(STYLE)!!) }.getOrDefault(Screensavers.Style.SKY)
         val saver = style.create(this).also { saver = it }
         if (saver is SkySaver) {
